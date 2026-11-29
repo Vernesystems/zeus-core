@@ -33,9 +33,11 @@ pub struct Meta {
     /// Highest durable event already reflected in provenance manifests (outbox cursor; never above
     /// `audit_cursor`).
     pub manifest_cursor: u64,
-    /// Highest event registered in the shared artifact store.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub artifact_cursor: u64,
+    /// Highest event registered in the shared artifact store (outbox cursor; never above
+    /// `audit_cursor`). `None` (absent on disk) while the artifact store is disabled: only an
+    /// enabled store, which sets it with `set_artifact_cursor`, holds back event pruning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_cursor: Option<u64>,
     /// The newest audit record, updated after each audit fsync.
     pub audit_head: Option<AuditHead>,
 }

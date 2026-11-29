@@ -378,3 +378,55 @@ fn receipt_retention_tracks_job_lifetime_and_binds_method() {
     assert!(txn.idempotency("client", "download").unwrap().is_none());
     txn.commit().unwrap();
 }
+
+/// Appends `count` durable events and moves the audit and manifest outbox cursors to the last one.
+fn events_through_outboxes(journal: &Journal, count: u64) {
+    journal
+        .transact(|t| {
+            for _ in 0..count {
+                t.append_event(
+                    Timestamp::UNIX_EPOCH,
+                    None,
+                    None,
+                    EventPayload::DaemonKillSwitch(zeus_types::event::DaemonKillSwitchData {
+                        engaged: false,
+                        grants_revoked: 0,
+                        jobs_paused: 0,
+                        by: Actor::engine(),
+                    }),
+                )?;
+            }
+            t.set_cursors(count, count)
+        })
+        .unwrap();
+}
+fn prune(journal: &Journal, through: u64) -> u64 {
+    journal
+        .transact(|t| t.prune_events(EventSeq::new(through)?))
+        .unwrap()
+}
+
+#[test]
+fn event_pruning_ignores_the_artifact_cursor_when_the_artifact_store_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(&dir.path().join("prune.redb"));
+    events_through_outboxes(&journal, 5);
+    // No artifact store ever registered a cursor: only the audit and manifest outboxes cap pruning.
+    assert_eq!(prune(&journal, 5), 5);
+}
+
+#[test]
+fn event_pruning_waits_for_the_artifact_store_once_it_is_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prune.redb");
+    let journal = open(&path);
+    events_through_outboxes(&journal, 5);
+    // An enabled store that has registered nothing yet keeps every event, also after a reopen.
+    journal.transact(|t| t.set_artifact_cursor(0)).unwrap();
+    drop(journal);
+    let journal = open(&path);
+    assert_eq!(prune(&journal, 5), 0);
+    journal.transact(|t| t.set_artifact_cursor(2)).unwrap();
+    assert_eq!(prune(&journal, 5), 2);
+    assert!(journal.transact(|t| t.set_artifact_cursor(1)).is_err());
+}
