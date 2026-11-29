@@ -15,21 +15,27 @@ use tokio::sync::oneshot;
 use crate::error::{SessionError, SessionResult};
 use crate::protocol::MessageId;
 
+/// Outstanding slots by request id. Each slot carries the generation of the registration that
+/// created it, so a handle only ever removes its own slot, never a later one that reused the id.
+type Slots<T> = Arc<Mutex<HashMap<MessageId, (u64, oneshot::Sender<SessionResult<T>>)>>>;
+
 /// Tracks outstanding requests whose response type is `T`.
 #[derive(Debug)]
 pub struct RequestCorrelator<T> {
     prefix: char,
     counter: AtomicU64,
-    pending: Arc<Mutex<HashMap<MessageId, oneshot::Sender<SessionResult<T>>>>>,
+    generation: AtomicU64,
+    pending: Slots<T>,
 }
 
 /// A registered request waiting for its answer.
 #[derive(Debug)]
 pub struct PendingResponse<T> {
     id: MessageId,
+    generation: u64,
     receiver: oneshot::Receiver<SessionResult<T>>,
     timeout: Duration,
-    pending: Arc<Mutex<HashMap<MessageId, oneshot::Sender<SessionResult<T>>>>>,
+    pending: Slots<T>,
 }
 
 impl<T: Send + 'static> RequestCorrelator<T> {
@@ -39,6 +45,7 @@ impl<T: Send + 'static> RequestCorrelator<T> {
         Self {
             prefix,
             counter: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -58,7 +65,7 @@ impl<T: Send + 'static> RequestCorrelator<T> {
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.retain(|_, sender| !sender.is_closed());
+        pending.retain(|_, (_, sender)| !sender.is_closed());
         if pending.contains_key(&id) {
             return Err(SessionError::DuplicateId);
         }
@@ -66,9 +73,11 @@ impl<T: Send + 'static> RequestCorrelator<T> {
             return Err(SessionError::Protocol("too many outstanding requests"));
         }
         let (sender, receiver) = oneshot::channel();
-        pending.insert(id.clone(), sender);
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        pending.insert(id.clone(), (generation, sender));
         Ok(PendingResponse {
             id,
+            generation,
             receiver,
             timeout,
             pending: self.pending.clone(),
@@ -82,7 +91,7 @@ impl<T: Send + 'static> RequestCorrelator<T> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(re)
-            .is_some_and(|sender| sender.send(response).is_ok())
+            .is_some_and(|(_, sender)| sender.send(response).is_ok())
     }
 
     /// Fails every outstanding request, for example with [`SessionError::ConnectionLost`] when the
@@ -94,7 +103,7 @@ impl<T: Send + 'static> RequestCorrelator<T> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for (_, sender) in pending {
+        for (_, (_, sender)) in pending {
             let _ = sender.send(Err(make_error()));
         }
     }
@@ -127,10 +136,17 @@ impl<T> PendingResponse<T> {
 
 impl<T> Drop for PendingResponse<T> {
     fn drop(&mut self) {
-        self.pending
+        let mut pending = self
+            .pending
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The slot may already be gone (resolved or failed) and its id reused by a newer request.
+        if pending
+            .get(&self.id)
+            .is_some_and(|(generation, _)| *generation == self.generation)
+        {
+            pending.remove(&self.id);
+        }
     }
 }
 
@@ -186,6 +202,20 @@ mod runtime_tests {
             first.wait().await,
             Err(SessionError::ConnectionLost)
         ));
+        assert_eq!(c.outstanding(), 0);
+    }
+    #[tokio::test]
+    async fn dropping_a_stale_handle_leaves_a_reused_id_alone() {
+        let c = RequestCorrelator::<u32>::new('d');
+        let id = MessageId::new("x1").unwrap();
+        let stale = c.register(id.clone(), Duration::from_secs(5)).unwrap();
+        assert!(c.resolve(&id, Ok(1)));
+        // The id is free again and is registered for a new request before the old handle goes.
+        let fresh = c.register(id.clone(), Duration::from_secs(5)).unwrap();
+        drop(stale);
+        assert_eq!(c.outstanding(), 1);
+        assert!(c.resolve(&id, Ok(2)));
+        assert_eq!(fresh.wait().await.unwrap(), 2);
         assert_eq!(c.outstanding(), 0);
     }
 }
