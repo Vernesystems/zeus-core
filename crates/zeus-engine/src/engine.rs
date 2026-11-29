@@ -460,7 +460,8 @@ impl Engine {
                 .unwrap_or("download")
                 .to_owned()
         });
-        let name = zeus_fs::sanitize_filename(&raw, &zeus_fs::SanitizeOptions::default())?.name;
+        // Download names leave room for the `.zpart` data file created beside the destination.
+        let name = zeus_fs::sanitize_filename(&raw, &zeus_fs::SanitizeOptions::download())?.name;
         let id = self.inner.ids.job_id();
         let now = self.inner.clock.now();
         let mut dest = dir.join(&name);
@@ -480,11 +481,23 @@ impl Engine {
                 return Err(zeus_fs::FsError::AlreadyExists.into());
             }
             let path = Path::new(&name);
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            dest = dir.join(match path.extension() {
-                Some(ext) => format!("{stem} ({}).{}", n + 1, ext.to_string_lossy()),
-                None => format!("{stem} ({})", n + 1),
-            });
+            let mut stem = path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let suffix = format!(" ({})", n + 1);
+            let ext = path
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            // Shorten the stem so the numbered name (and its `.zpart`) still fits.
+            while stem.len() + suffix.len() + ext.len() > zeus_fs::MAX_DOWNLOAD_NAME_BYTES {
+                if stem.pop().is_none() {
+                    break;
+                }
+            }
+            dest = dir.join(format!("{stem}{suffix}{ext}"));
         }
         let mut job = Job::new(id, request.spec, JobState::Queued, now);
         let mut approval = None;
