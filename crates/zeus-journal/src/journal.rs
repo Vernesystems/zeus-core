@@ -466,6 +466,16 @@ pub fn apply_transition_in(
     transition(txn, request, update, false)
 }
 
+/// Whether `transition` requeues a job after a wait the engine did not control, so the
+/// transient-stall window (`retry_no_progress_since`, budget `TRANSIENT_STALL_LIMIT_MS`) starts
+/// again: an approval granted (S30), a resume (S50) or startup recovery (S95). Time spent paused,
+/// awaiting a person or with the daemon down is not the server stalling. The retry timer (S60)
+/// keeps the window running, and so does a delivered session (S40), so that a session that keeps
+/// failing right after renewal still runs into the budget.
+fn restarts_stall_window(transition: &str) -> bool {
+    matches!(transition, "S30" | "S50" | "S95")
+}
+
 fn transition(
     txn: &mut dyn WriteTxn,
     request: TransitionRequest,
@@ -498,6 +508,9 @@ fn transition(
     }
     if to != JobState::RetryScheduled {
         record.job.retry.next_attempt_at = None;
+    }
+    if restarts_stall_window(request.transition) {
+        record.internal.retry_no_progress_since = Some(request.now);
     }
     if !matches!(to, JobState::Downloading | JobState::Verifying) {
         record.job.progress.rate_ewma = 0;

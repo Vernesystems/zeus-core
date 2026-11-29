@@ -305,3 +305,36 @@ async fn shutdown_announcement_is_durable_immediate_and_idempotent() {
         1
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_pause_does_not_use_up_the_transient_stall_budget() {
+    // Two 503s, then the file: the second 503 arrives right after a resume.
+    let server = server(503, 2, Some("1")).await;
+    let r = rig().await;
+    let id = enqueue(&r, server.url.clone()).await;
+    state(&r.engine, id, JobState::RetryScheduled).await;
+    r.engine.control(id, ControlAction::Pause).await.unwrap();
+    state(&r.engine, id, JobState::Paused).await;
+    // Make the pause look 25 hours long: the stall window and the last progress are that old.
+    let long_ago = Timestamp::now()
+        .checked_sub(Duration::from_secs(25 * 3600))
+        .unwrap();
+    r.journal
+        .transact(|t| {
+            let mut record = t.job(id)?.unwrap();
+            record.internal.retry_no_progress_since = Some(long_ago);
+            record.job.retry.last_progress_at = Some(long_ago);
+            t.put_job(&record)
+        })
+        .unwrap();
+    r.engine.control(id, ControlAction::Resume).await.unwrap();
+    // The first transient error after the resume is retried, and the download then completes.
+    let completed = state(&r.engine, id, JobState::Completed).await;
+    assert_eq!(
+        std::fs::read(completed.result.unwrap().path).unwrap(),
+        b"payload!"
+    );
+    // Both 503s were served (the probe and the data request follow).
+    assert!(server.calls.load(Ordering::SeqCst) >= 3);
+    r.engine.shutdown().await.unwrap();
+}
