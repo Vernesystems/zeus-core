@@ -188,6 +188,89 @@ fn scrub_damage_repair_gc_preserves_user_files_and_kept_objects() {
     assert_eq!(std::fs::read(source).unwrap(), b"original");
     assert_eq!(store.get(a.id).unwrap().state, ArtifactState::Deleted);
 }
+/// Ingests each content in order, one second apart, into a store with `quota` bytes, and returns
+/// the store and the artifact ids (oldest first).
+fn fill(
+    dir: &std::path::Path,
+    quota: u64,
+    contents: &[&[u8]],
+) -> (ArtifactStore, Arc<ManualClock>, Vec<zeus_types::ArtifactId>) {
+    let clock = Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH));
+    let store = ArtifactStore::open(
+        &dir.join("store"),
+        StoreConfig {
+            quota_bytes: Some(quota),
+            min_free_bytes: 0,
+            gc_grace: std::time::Duration::ZERO,
+            ..StoreConfig::default()
+        },
+        Arc::new(RealFs),
+        clock.clone(),
+        None,
+    )
+    .unwrap();
+    let source = dir.join("source");
+    let mut ids = vec![];
+    for content in contents {
+        clock.advance(std::time::Duration::from_secs(1));
+        std::fs::write(&source, content).unwrap();
+        ids.push(store.ingest(&source, draft(), None).unwrap().id);
+    }
+    (store, clock, ids)
+}
+fn present(store: &ArtifactStore, ids: &[zeus_types::ArtifactId]) -> Vec<bool> {
+    ids.iter()
+        .map(|id| store.get(*id).unwrap().object.state == ObjectState::Present)
+        .collect()
+}
+
+#[test]
+fn quota_pressure_evicts_only_the_least_recently_used_objects_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    // 9 of 10 bytes used; a 2-byte ingest needs 1 byte, so only the oldest object goes.
+    let (store, clock, ids) = fill(dir.path(), 10, &[b"aaa", b"bbb", b"ccc"]);
+    clock.advance(std::time::Duration::from_secs(1));
+    std::fs::write(dir.path().join("source"), b"dd").unwrap();
+    store
+        .ingest(&dir.path().join("source"), draft(), None)
+        .unwrap();
+    assert_eq!(present(&store, &ids), [false, true, true]);
+}
+
+#[test]
+fn quota_pressure_evicts_several_objects_when_one_is_not_enough() {
+    let dir = tempfile::tempdir().unwrap();
+    // 9 of 10 bytes used; a 5-byte ingest needs 4 bytes: the two oldest objects (6 bytes) go.
+    let (store, clock, ids) = fill(dir.path(), 10, &[b"aaa", b"bbb", b"ccc"]);
+    clock.advance(std::time::Duration::from_secs(1));
+    std::fs::write(dir.path().join("source"), b"eeeee").unwrap();
+    store
+        .ingest(&dir.path().join("source"), draft(), None)
+        .unwrap();
+    assert_eq!(present(&store, &ids), [false, false, true]);
+}
+
+#[test]
+fn quota_pressure_evicts_nothing_when_eviction_cannot_make_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, clock, mut ids) = fill(dir.path(), 10, &[b"ccc"]);
+    let source = dir.path().join("source");
+    for content in [b"aaa", b"bbb"] {
+        clock.advance(std::time::Duration::from_secs(1));
+        std::fs::write(&source, content).unwrap();
+        let mut kept = draft();
+        kept.record.retention = Retention::Keep;
+        ids.push(store.ingest(&source, kept, None).unwrap().id);
+    }
+    // 9 of 10 bytes used, 6 of them kept; a 5-byte ingest needs 4 but only 3 are evictable.
+    std::fs::write(&source, b"eeeee").unwrap();
+    assert!(matches!(
+        store.ingest(&source, draft(), None),
+        Err(ArtifactError::QuotaExceeded)
+    ));
+    assert_eq!(present(&store, &ids), [true, true, true]);
+}
+
 #[test]
 fn quota_and_untrusted_lineage_fail_without_artifacts() {
     let dir = tempfile::tempdir().unwrap();
