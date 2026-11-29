@@ -116,59 +116,76 @@ pub fn sanitize_filename(raw: &str, options: &SanitizeOptions) -> FsResult<Sanit
         name = name.replace("..", "_");
         reasons.push(SanitizeReason::PathSeparators);
     }
-    let trimmed = name.trim_end_matches(['.', ' ']).to_string();
-    if trimmed != name {
-        reasons.push(SanitizeReason::TrailingDotsOrSpaces);
-        name = trimmed;
-    }
-    if name.is_empty() {
-        if options.fallback.is_empty() || options.fallback == raw {
-            return Err(FsError::InvalidName("unusable fallback"));
-        }
-        let mut fallback = sanitize_filename(
-            &options.fallback,
-            &SanitizeOptions {
-                fallback: String::new(),
-                ..options.clone()
-            },
-        )?;
-        fallback.reasons.push(SanitizeReason::EmptyFallback);
-        return Ok(fallback);
-    }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
-    {
-        name.insert(0, '_');
-        reasons.push(SanitizeReason::ReservedDeviceName);
-    }
     let max = options.max_bytes.min(255);
     if max == 0 {
         return Err(FsError::InvalidName("zero name length limit"));
     }
-    if name.len() > max || name.encode_utf16().count() > 255 {
-        let (stem, ext) = name
-            .rsplit_once('.')
-            .filter(|(_, ext)| ext.len() < max / 2)
-            .map_or((name.as_str(), String::new()), |(s, e)| {
-                (s, format!(".{e}"))
-            });
-        let mut shortened = stem.to_string();
-        while shortened.len() + ext.len() > max
-            || shortened.encode_utf16().count() + ext.encode_utf16().count() > 255
-        {
-            shortened.pop();
+    // Trimming, the device-name prefix and truncation can each undo another: truncation can end
+    // the name in a space or dot or expose a device stem ("CON" + spaces), and the "_" prefix can
+    // push a name over the limit. Repeat until no step changes the name. The prefix is added at
+    // most once (a name starting with "_" is never a device name), so this ends within a few
+    // rounds; each round also only shortens the name or adds that single prefix.
+    loop {
+        if name.len() > max || name.encode_utf16().count() > 255 {
+            let (stem, ext) = name
+                .rsplit_once('.')
+                .filter(|(_, ext)| ext.len() < max / 2)
+                .map_or((name.as_str(), String::new()), |(s, e)| {
+                    (s, format!(".{e}"))
+                });
+            let mut shortened = stem.to_string();
+            while shortened.len() + ext.len() > max
+                || shortened.encode_utf16().count() + ext.encode_utf16().count() > 255
+            {
+                if shortened.pop().is_none() {
+                    break;
+                }
+            }
+            name = shortened + &ext;
+            reasons.push(SanitizeReason::Truncated);
         }
-        name = shortened + &ext;
-        reasons.push(SanitizeReason::Truncated);
+        let trimmed = name.trim_end_matches(['.', ' ']);
+        if trimmed.len() != name.len() {
+            name = trimmed.to_owned();
+            reasons.push(SanitizeReason::TrailingDotsOrSpaces);
+        }
+        if name.is_empty() {
+            return sanitized_fallback(raw, options);
+        }
+        let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.len() == 4
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+        {
+            name.insert(0, '_');
+            reasons.push(SanitizeReason::ReservedDeviceName);
+            continue;
+        }
+        if name.len() <= max && name.encode_utf16().count() <= 255 {
+            break;
+        }
     }
-    if name.is_empty() {
-        return Err(FsError::InvalidName("name limit is too small"));
-    }
-    reasons.dedup();
+    // Each reason once, in the order it first applied (the loop above can repeat a step).
+    let mut seen = std::collections::HashSet::new();
+    reasons.retain(|r| seen.insert(*r));
     Ok(SanitizedName { name, reasons })
+}
+
+/// The sanitized `options.fallback`, used when nothing usable remains of `raw`.
+fn sanitized_fallback(raw: &str, options: &SanitizeOptions) -> FsResult<SanitizedName> {
+    if options.fallback.is_empty() || options.fallback == raw {
+        return Err(FsError::InvalidName("unusable fallback"));
+    }
+    let mut fallback = sanitize_filename(
+        &options.fallback,
+        &SanitizeOptions {
+            fallback: String::new(),
+            ..options.clone()
+        },
+    )?;
+    fallback.reasons.push(SanitizeReason::EmptyFallback);
+    Ok(fallback)
 }
 
 /// How to pick a new name when the desired one is taken (03 section 3.2).
@@ -254,5 +271,53 @@ mod tests {
             "c:\\users\\ada\\a.zip"
         );
         assert_eq!(reservation_key("/home/Ada/A.zip", false), "/home/Ada/A.zip");
+    }
+
+    fn sanitized(raw: &str) -> String {
+        sanitize_filename(raw, &SanitizeOptions::default())
+            .unwrap()
+            .name
+    }
+    fn assert_valid(raw: &str, name: &str) {
+        assert!(name.len() <= 255, "{} bytes", name.len());
+        assert!(
+            crate::directory::validate_filename(std::ffi::OsStr::new(name)).is_ok(),
+            "input of {} bytes became an invalid name ending in {:?}",
+            raw.len(),
+            name.chars().last()
+        );
+    }
+
+    #[test]
+    fn truncation_never_leaves_a_trailing_space_or_dot() {
+        for raw in [
+            format!("{} {}", "a".repeat(254), "b".repeat(10)),
+            format!("{}.{}", "a".repeat(254), "b".repeat(200)),
+            format!("{}   {}", "a".repeat(253), "b".repeat(10)),
+        ] {
+            let name = sanitized(&raw);
+            assert!(!name.ends_with([' ', '.']), "{:?}", name.chars().last());
+            assert_valid(&raw, &name);
+        }
+    }
+
+    #[test]
+    fn truncation_that_exposes_a_device_name_is_neutralised() {
+        // Truncating then trimming leaves just "CON".
+        let raw = format!("CON{}x", " ".repeat(300));
+        let name = sanitized(&raw);
+        assert_eq!(name, "_CON");
+        assert_valid(&raw, &name);
+        // A device name prefixed at the length limit still fits.
+        let raw = format!("CON.{}", "x".repeat(251));
+        let name = sanitized(&raw);
+        assert!(name.starts_with("_CON."), "{name}");
+        assert_valid(&raw, &name);
+    }
+
+    #[test]
+    fn a_name_that_truncates_to_nothing_uses_the_fallback() {
+        let raw = format!("{}x", " ".repeat(300));
+        assert_eq!(sanitized(&raw), "download");
     }
 }
