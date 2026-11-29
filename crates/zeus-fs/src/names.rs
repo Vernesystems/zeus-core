@@ -135,12 +135,7 @@ pub fn sanitize_filename(raw: &str, options: &SanitizeOptions) -> FsResult<Sanit
         fallback.reasons.push(SanitizeReason::EmptyFallback);
         return Ok(fallback);
     }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
-    {
+    if is_reserved_device_name(&name) {
         name.insert(0, '_');
         reasons.push(SanitizeReason::ReservedDeviceName);
     }
@@ -169,6 +164,31 @@ pub fn sanitize_filename(raw: &str, options: &SanitizeOptions) -> FsResult<Sanit
     }
     reasons.dedup();
     Ok(SanitizedName { name, reasons })
+}
+
+/// Whether Windows treats `name` as a device rather than a file: `CON PRN AUX NUL CONIN$ CONOUT$`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9` and the superscript `COM¹`-`COM³`, `LPT¹`-`LPT³`, in any case, with
+/// or without an extension, and with trailing spaces before the extension (`"CON .txt"`).
+///
+/// The single definition for both [`sanitize_filename`] (which neutralises such names) and
+/// [`crate::directory::validate_filename`] (which rejects them), so the sanitizer can never emit a
+/// name the file-system layer refuses.
+pub(crate) fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let digit = chars.next();
+    (prefix == "COM" || prefix == "LPT")
+        && chars.next().is_none()
+        && digit.is_some_and(|d| matches!(d, '1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'))
 }
 
 /// How to pick a new name when the desired one is taken (03 section 3.2).
@@ -254,5 +274,55 @@ mod tests {
             "c:\\users\\ada\\a.zip"
         );
         assert_eq!(reservation_key("/home/Ada/A.zip", false), "/home/Ada/A.zip");
+    }
+
+    #[test]
+    fn every_device_name_is_neutralised_into_a_valid_name() {
+        for raw in [
+            "CON",
+            "aux.txt",
+            "nul.tar.gz",
+            "COM1",
+            "lpt9.log",
+            "CONIN$",
+            "conout$.log",
+            "COM\u{b9}.txt",
+            "lpt\u{b3}",
+            "CON .txt",
+            "nul   .tar.gz",
+        ] {
+            let sanitized = sanitize_filename(raw, &SanitizeOptions::default()).unwrap();
+            assert!(
+                crate::directory::validate_filename(std::ffi::OsStr::new(&sanitized.name)).is_ok(),
+                "{raw:?} became {:?}, which is still a device name",
+                sanitized.name
+            );
+            assert!(
+                sanitized
+                    .reasons
+                    .contains(&SanitizeReason::ReservedDeviceName),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_that_only_look_like_devices_are_kept() {
+        for raw in [
+            "CONSOLE.txt",
+            "COM10",
+            "LPT0.txt",
+            "nullable",
+            "aux-data.bin",
+        ] {
+            let sanitized = sanitize_filename(raw, &SanitizeOptions::default()).unwrap();
+            assert_eq!(sanitized.name, raw);
+        }
+    }
+
+    #[test]
+    fn validation_rejects_superscript_devices_with_a_padded_stem() {
+        let name = std::ffi::OsStr::new("COM\u{b9} .txt");
+        assert!(crate::directory::validate_filename(name).is_err());
     }
 }
