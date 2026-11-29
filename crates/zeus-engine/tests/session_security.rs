@@ -847,3 +847,26 @@ async fn a_batch_join_never_reopens_an_approval_decided_meanwhile() {
     assert_eq!(stored.revision, Some(1));
     r.engine.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_os_notification_may_engage_but_not_release_the_kill_switch() {
+    let r = rig(false, true).await;
+    r.engine
+        .set_kill_switch(true, Actor::human(Surface::OsNotification))
+        .await
+        .expect("a human on an OS notification may engage the kill switch");
+    assert!(r.journal.meta().unwrap().kill_switch_engaged());
+    // Releasing restores the ability to act, which only an approving surface may do.
+    assert!(
+        r.engine
+            .set_kill_switch(false, Actor::human(Surface::OsNotification))
+            .await
+            .is_err()
+    );
+    r.engine
+        .set_kill_switch(false, Actor::human(Surface::Tui))
+        .await
+        .unwrap();
+    assert!(!r.journal.meta().unwrap().kill_switch_engaged());
+    r.engine.shutdown().await.unwrap();
+}
