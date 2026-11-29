@@ -576,6 +576,7 @@ impl AuditLog {
             }
         }
         let now = Timestamp::now();
+        let mut unfinished_rotation = None;
         let (index, head) = if files.is_empty() {
             let index = 1;
             let id = chain_id.unwrap_or_else(|| zeus_types::IdGenerator::new().chain_id());
@@ -596,7 +597,7 @@ impl AuditLog {
                     .ok_or(VerifyError::Invalid("missing audit genesis"))?,
             )
         } else {
-            let report = verify_dir(
+            let (report, pending) = verify_dir_allowing_pending_rotation(
                 dir,
                 &VerifyOptions {
                     key: options.key,
@@ -609,7 +610,23 @@ impl AuditLog {
             if chain_id.is_some_and(|id| id != head.chain_id) {
                 return Err(AuditFailure::of(AuditFailureKind::AnchorMismatch).into());
             }
-            (files.last().map_or(1, |f| f.0), head)
+            let mut index = files.last().map_or(1, |f| f.0);
+            if let Some(name) = pending {
+                // The last file ends with `audit.rotated` but its successor is missing: a crash
+                // before the file was created, or the newest file(s) were removed. Finish the
+                // rotation instead of appending after the rotation record, and record the gap
+                // below so it stays visible in the chain.
+                index = index
+                    .checked_add(1)
+                    .ok_or(VerifyError::Invalid("audit file index exhausted"))?;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .create_new(true)
+                    .open(dir.join(&name))?
+                    .sync_all()?;
+                unfinished_rotation = Some(name);
+            }
+            (index, head)
         };
         let path = dir.join(format!("audit-{index:08}.jsonl"));
         let file = std::fs::OpenOptions::new().append(true).open(path)?;
@@ -637,6 +654,17 @@ impl AuditLog {
             entry
                 .data
                 .insert("quarantine_file".into(), Value::String(name));
+            log.append(entry)?;
+        }
+        if let Some(name) = unfinished_rotation {
+            let mut entry =
+                AuditEntry::new(now, Actor::system(), actions::RECOVERED, AuditOutcome::Ok);
+            entry
+                .data
+                .insert("reason".into(), Value::String("rotation_incomplete".into()));
+            entry
+                .data
+                .insert("missing_file".into(), Value::String(name));
             log.append(entry)?;
         }
         Ok(log)
@@ -735,7 +763,30 @@ pub struct VerifyReport {
 
 /// Verifies every `audit-*.jsonl` file in `dir` in index order: per-record checks, rotation
 /// continuity, the anchor and the journal head (04 section 4.5).
+///
+/// A log whose last file ends with `audit.rotated` fails with `MissingFile` naming the file that
+/// record announces. That state follows a crash between the rotation record and the creation of
+/// the next file, but it is also exactly what deleting the newest file(s) leaves behind; only an
+/// `anchor` or `journal_head` can tell the two apart. [`AuditLog::open`] recovers from it and
+/// records the gap.
 pub fn verify_dir(dir: &Path, options: &VerifyOptions) -> VerifyResult<VerifyReport> {
+    let (report, pending) = verify_dir_allowing_pending_rotation(dir, options)?;
+    if let Some(missing) = pending {
+        return Err(AuditFailure {
+            file: Some(missing),
+            ..AuditFailure::of(AuditFailureKind::MissingFile)
+        }
+        .into());
+    }
+    Ok(report)
+}
+
+/// [`verify_dir`], except that a final `audit.rotated` record whose announced file does not exist
+/// yet is returned as `Some(file name)` instead of an error.
+fn verify_dir_allowing_pending_rotation(
+    dir: &Path,
+    options: &VerifyOptions,
+) -> VerifyResult<(VerifyReport, Option<String>)> {
     let files = audit_files(dir)?;
     let disk_anchor = if dir.join("anchor.json").try_exists()? {
         Some(serde_json::from_slice::<AuditHead>(&std::fs::read(
@@ -792,18 +843,37 @@ pub fn verify_dir(dir: &Path, options: &VerifyOptions) -> VerifyResult<VerifyRep
             count += 1;
             last = Some(value);
         }
-        if position + 1 < files.len() {
+        // Every file but the last must end with `audit.rotated`; the last one may too, when the
+        // file it announces was never created (or was removed).
+        let is_final = position + 1 == files.len();
+        let ends_rotated = last
+            .as_ref()
+            .is_some_and(|l| l["action"] == actions::ROTATED);
+        next_expected = None;
+        if !is_final || ends_rotated {
             let last = last.ok_or_else(|| AuditFailure::of(AuditFailureKind::Rotation))?;
             if last["action"] != actions::ROTATED {
                 return Err(AuditFailure::of(AuditFailureKind::Rotation).into());
             }
-            next_expected = last["data"]["next_file"].as_str().map(str::to_owned);
-            if next_expected.is_none() {
+            let next = last["data"]["next_file"]
+                .as_str()
+                .ok_or_else(|| AuditFailure::of(AuditFailureKind::Rotation))?;
+            // Only the next index is a valid successor; this also keeps a forged record from
+            // steering `AuditLog::open` into creating a file anywhere else.
+            if index
+                .checked_add(1)
+                .map(|n| format!("audit-{n:08}.jsonl"))
+                .as_deref()
+                != Some(next)
+            {
                 return Err(AuditFailure::of(AuditFailureKind::Rotation).into());
             }
+            next_expected = Some(next.to_owned());
         }
         previous_index = Some(*index);
     }
+    // Set only when the last file announced a successor that does not exist.
+    let pending = next_expected;
     for anchor in [options.anchor.as_ref(), options.journal_head.as_ref()]
         .into_iter()
         .flatten()
@@ -815,11 +885,14 @@ pub fn verify_dir(dir: &Path, options: &VerifyOptions) -> VerifyResult<VerifyRep
             return Err(AuditFailure::at(AuditFailureKind::AnchorMismatch, anchor.seq).into());
         }
     }
-    Ok(VerifyReport {
-        records: count,
-        head,
-        warnings: Vec::new(),
-    })
+    Ok((
+        VerifyReport {
+            records: count,
+            head,
+            warnings: Vec::new(),
+        },
+        pending,
+    ))
 }
 
 fn audit_files(dir: &Path) -> VerifyResult<Vec<(u64, PathBuf)>> {

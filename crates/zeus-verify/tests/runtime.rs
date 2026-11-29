@@ -95,3 +95,96 @@ fn disguised_html_is_quarantined() {
     .unwrap();
     assert!(reasons.contains(&zeus_types::QuarantineReason::HtmlDisguised));
 }
+
+/// A rotated log (at least three files) whose newest file is then removed, as after a crash
+/// between writing `audit.rotated` and creating the next file, or after someone deleted it.
+/// Returns the missing file's name.
+fn rotated_log_missing_newest_file(
+    dir: &std::path::Path,
+    chain: zeus_types::ChainId,
+    store: zeus_types::StoreId,
+) -> String {
+    let options = AuditOptions {
+        rotate_bytes: 1024,
+        ..AuditOptions::default()
+    };
+    let log = AuditLog::open(dir, Some(chain), store, "test", options).unwrap();
+    for _ in 0..12 {
+        log.append(AuditEntry::new(
+            Timestamp::now(),
+            Actor::system(),
+            actions::DAEMON_STARTED,
+            AuditOutcome::Ok,
+        ))
+        .unwrap();
+    }
+    drop(log);
+    let newest = audit_file_names(dir).pop().unwrap();
+    assert!(audit_file_names(dir).len() >= 3);
+    std::fs::remove_file(dir.join(&newest)).unwrap();
+    newest
+}
+fn audit_file_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("audit-") && n.ends_with(".jsonl"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn verify_dir_reports_the_file_named_by_a_final_rotation_as_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = IdGenerator::new();
+    let missing = rotated_log_missing_newest_file(dir.path(), ids.chain_id(), ids.store_id());
+    match verify_dir(dir.path(), &VerifyOptions::default()) {
+        Err(zeus_verify::VerifyError::Audit(failure)) => {
+            assert_eq!(
+                failure.kind,
+                zeus_verify::error::AuditFailureKind::MissingFile
+            );
+            assert_eq!(failure.file.as_deref(), Some(missing.as_str()));
+        }
+        other => panic!("expected a missing-file failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn open_after_an_unfinished_rotation_creates_the_file_and_records_the_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let ids = IdGenerator::new();
+    let (chain, store) = (ids.chain_id(), ids.store_id());
+    let missing = rotated_log_missing_newest_file(dir.path(), chain, store);
+    let log = AuditLog::open(
+        dir.path(),
+        Some(chain),
+        store,
+        "test",
+        AuditOptions::default(),
+    )
+    .unwrap();
+    log.append(AuditEntry::new(
+        Timestamp::now(),
+        Actor::system(),
+        actions::DAEMON_STARTED,
+        AuditOutcome::Ok,
+    ))
+    .unwrap();
+    drop(log);
+    // The named file now exists, starts with the recovery record, and the whole log verifies.
+    assert_eq!(audit_file_names(dir.path()).last(), Some(&missing));
+    let first: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(dir.path().join(&missing))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first["action"], actions::RECOVERED);
+    assert_eq!(first["data"]["reason"], "rotation_incomplete");
+    assert_eq!(first["data"]["missing_file"], missing.as_str());
+    assert!(verify_dir(dir.path(), &VerifyOptions::default()).is_ok());
+}
