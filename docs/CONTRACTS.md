@@ -10,6 +10,8 @@ The normative specifications for Zeus live in the **`zeus` repository** under `d
 | `03-journal-and-commit-protocol.md` | Records, commit protocol, resume validation, finalization, recovery, invariants I1 to I12 | `zeus-journal` (records, traits, policy, faults), `zeus-fs` (`Filesystem`, finalize decision), `zeus-control::RangeSet` | `zeus-journal/tests/spec_conformance.rs` (record shapes), range-set property tests (I4); crash-point simulation is the implementation task's deliverable |
 | `04-audit-log-and-provenance.md` | Hash-chained audit log, provenance manifest, OS metadata | `zeus-verify` (`audit`, `provenance`), `zeus-fs::provenance` | `zeus-verify/tests/spec_vectors.rs`: the published 11-record chain verifies, every tamper is detected, the manifest example parses |
 | `05` to `12` | Daemon API, MCP tools, approvals, workflow plan, LLM ladder, A2A, CLI, security invariants | the `zeus` repository (`zeus-api`, `zeus-mcp`, ...) | there |
+| `13-artifacts-and-content-store.md` | Shared content-addressed artifact store: records, ingest, materialization, bundles, maintenance | `zeus-artifact` (`model`, `store`, `bundle`, `maintenance`) | `zeus-artifact/tests/spec_conformance.rs`: every `Artifact` and `ImportRecord` example round-tripped through the strict `artifact.v1` schema. The `artifact-maintenance.v1` schema has no conformance test yet |
+| `14-cloud-destinations-and-delivery.md` | Cloud destinations and delivery | not implemented in this workspace (`zeus-fs::cloud` only detects cloud-synced folders) | none here; `cloud.v1` and its examples are copied into `spec-fixtures/` and kept current by the fixture check |
 
 ## Fixtures
 

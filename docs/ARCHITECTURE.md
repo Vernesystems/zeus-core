@@ -14,12 +14,14 @@ flowchart BT
   session["zeus-session<br/>native messaging v1, codec, consent, providers"]
   http["zeus-http<br/>transport, parsers, classify, prober, fetcher"]
   engine["zeus-engine<br/>Engine, EngineBuilder"]
+  artifact["zeus-artifact<br/>content-addressed store, ingest, materialize, bundles, GC, scrub"]
   control --> types
   fs --> types
   verify --> types
   journal --> types
   journal --> control
   journal --> fs
+  journal --> verify
   session --> types
   session --> control
   http --> types
@@ -32,7 +34,13 @@ flowchart BT
   engine --> journal
   engine --> session
   engine --> http
+  artifact --> types
+  artifact --> control
+  artifact --> fs
+  artifact --> verify
 ```
+
+`zeus-artifact` does not depend on the engine: the embedding daemon registers completed downloads through its outbox, so the store can also be used on its own.
 
 `zeus-types` has no I/O and no async code; it is the vocabulary everything else shares. Cross-crate seams are traits so the engine is deterministic under fakes: `Clock`, `RandomSource`, `Filesystem`/`DataFile`, `JournalStore`, `HttpTransport`, `SessionProvider`, `ProxyFetch`, `ConsentStore`, `AuditSink`, `ApprovalPort`, `ContentDetector`, `FaultInjector`.
 
