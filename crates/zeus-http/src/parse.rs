@@ -25,11 +25,17 @@ pub enum ContentRange {
     },
 }
 
-/// Parses a `Content-Range` value. Only the `bytes` unit is accepted. Rejects `last < first`, a `last`
-/// at or beyond a known `total`, numbers above 2^53 - 1, and any trailing text.
+/// Parses a `Content-Range` value. Only the `bytes` unit is accepted, in any case (RFC 9110
+/// section 14.1). Rejects `last < first`, a `last` at or beyond a known `total`, numbers above
+/// 2^53 - 1, and any trailing text.
 pub fn parse_content_range(value: &str) -> HttpResult<ContentRange> {
     let bad = || HttpError::Invalid("malformed Content-Range");
-    let rest = value.trim().strip_prefix("bytes").ok_or_else(bad)?;
+    let value = value.trim();
+    let rest = value
+        .get(..5)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes"))
+        .and_then(|_| value.get(5..))
+        .ok_or_else(bad)?;
     let rest = rest.strip_prefix(' ').ok_or_else(bad)?.trim_start();
     let (spec, total) = rest.split_once('/').ok_or_else(bad)?;
     let number = |s: &str| -> HttpResult<u64> {
@@ -222,6 +228,31 @@ mod tests {
                 total: Some(3)
             }
         );
+    }
+
+    #[test]
+    fn content_range_unit_ignores_case() {
+        // RFC 9110 section 14.1: range units are case-insensitive.
+        assert_eq!(
+            parse_content_range("Bytes 0-0/10").unwrap(),
+            ContentRange::Satisfied {
+                range: r(0, 1),
+                total: Some(10)
+            }
+        );
+        assert_eq!(
+            parse_content_range("BYTES */20").unwrap(),
+            ContentRange::Unsatisfied { total: 20 }
+        );
+        // The unit must still be exactly `bytes`, followed by a space.
+        for bad in [
+            "Bytesx 0-0/10",
+            "Byte 0-0/10",
+            "bÿtes 0-0/10",
+            "Bytes0-0/10",
+        ] {
+            assert!(parse_content_range(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
