@@ -141,6 +141,10 @@ impl AimdController {
                     .floor() as u32)
                     .max(self.config.min);
                 reason = Reason::Throttled;
+                // The last throughput was measured with more connections. Comparing the next,
+                // naturally lower interval against it would read as a fresh drop and halve again;
+                // the next interval becomes the new baseline instead.
+                self.previous_throughput = None;
             }
             Signal::Interval { throughput_bps, .. } => {
                 if let Some(previous) = self.previous_throughput.filter(|p| *p > 0) {
@@ -205,5 +209,47 @@ mod tests {
                 .current(),
             2
         );
+    }
+
+    fn controller(initial: u32) -> AimdController {
+        AimdController::new(AimdConfig {
+            initial,
+            ..AimdConfig::default()
+        })
+        .unwrap()
+    }
+    fn interval(c: &mut AimdController, throughput_bps: u64) -> Decision {
+        c.observe(Signal::Interval {
+            throughput_bps,
+            rtt: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_throttle_is_not_followed_by_a_second_decrease() {
+        let mut c = controller(8);
+        interval(&mut c, 1000);
+        assert_eq!(c.observe(Signal::Throttled).unwrap().target, 4);
+        // Half the connections naturally move less data; that is not a new drop.
+        let d = interval(&mut c, 600);
+        assert_eq!(
+            d,
+            Decision {
+                target: 4,
+                reason: Reason::Hold
+            }
+        );
+    }
+
+    #[test]
+    fn control_resumes_from_the_first_interval_after_a_throttle() {
+        let mut c = controller(8);
+        interval(&mut c, 1000);
+        c.observe(Signal::Throttled).unwrap();
+        interval(&mut c, 600);
+        // Measured against the post-throttle baseline: +16% grows, a later halving still halves.
+        assert_eq!(interval(&mut c, 700).reason, Reason::Increase);
+        assert_eq!(interval(&mut c, 300).reason, Reason::ThroughputDrop);
     }
 }
