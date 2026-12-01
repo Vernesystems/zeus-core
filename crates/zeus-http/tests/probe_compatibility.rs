@@ -115,3 +115,85 @@ async fn empty_resource_does_not_issue_a_second_request() {
     assert_eq!(result.result.total_bytes, Some(0));
     assert_eq!(*transport.ranges.lock().unwrap(), vec![true]);
 }
+
+/// Answers every request with a bare `403`, recording whether a `Cookie` header was sent.
+struct Forbidden {
+    cookie_sent: Mutex<Vec<bool>>,
+}
+#[async_trait]
+impl HttpTransport for Forbidden {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.cookie_sent
+            .lock()
+            .unwrap()
+            .push(request.headers.contains_key("cookie"));
+        let mut headers = HeaderMap::new();
+        headers.insert("content-length", "0".parse().unwrap());
+        Ok(HttpResponse {
+            status: StatusCode::FORBIDDEN,
+            version: Version::HTTP_11,
+            headers,
+            url: request.url,
+            body: Box::pin(stream::iter([Ok(Bytes::new())])),
+        })
+    }
+}
+fn portal_session() -> zeus_http::SessionBinding {
+    use zeus_session::material::{Cookie, SameSite, SessionMaterial};
+    let origin = zeus_types::Origin::parse("https://portal.example").unwrap();
+    zeus_http::SessionBinding {
+        origin: origin.clone(),
+        material: Arc::new(SessionMaterial {
+            session_id: zeus_types::IdGenerator::new().session_lease_id(),
+            origin,
+            issued_at: zeus_types::Timestamp::now(),
+            ttl_ms: 600_000,
+            cookies: vec![Cookie {
+                name: "sid".into(),
+                value: zeus_types::SecretString::from("portal-cookie"),
+                domain: "portal.example".into(),
+                path: "/".into(),
+                secure: true,
+                http_only: true,
+                same_site: SameSite::Lax,
+                host_only: true,
+                expires_at: None,
+                partition_key: None,
+            }],
+            user_agent: "Zeus test".into(),
+            headers: BTreeMap::new(),
+            cookie_store_id: None,
+        }),
+    }
+}
+async fn forbidden_code(url: &str) -> (String, Vec<bool>) {
+    let transport = Arc::new(Forbidden {
+        cookie_sent: Mutex::new(vec![]),
+    });
+    let mut req = request();
+    req.url = HttpUrl::parse(url).unwrap();
+    req.session = Some(portal_session());
+    let result = HttpProber::new(transport.clone())
+        .probe(req, &CancellationToken::new())
+        .await;
+    let code = match result {
+        Err(zeus_http::HttpError::Classified(e)) => e.code.as_str().to_owned(),
+        other => panic!(
+            "expected a classified error, got {:?}",
+            other.map(|o| o.result)
+        ),
+    };
+    (code, transport.cookie_sent.lock().unwrap().clone())
+}
+
+#[tokio::test]
+async fn a_403_counts_against_the_session_only_when_its_cookies_were_sent() {
+    // Another origin: the session is not attached, so the 403 is the server's, not the session's.
+    let (code, cookies) = forbidden_code("https://cdn.example/file?sig=abc").await;
+    assert_eq!(cookies, vec![false]);
+    assert_eq!(code, "http.status_403");
+    // The session's own origin: its cookies went out, so the 403 points at the session.
+    let (code, cookies) = forbidden_code("https://portal.example/file").await;
+    assert_eq!(cookies, vec![true]);
+    assert_eq!(code, "http.forbidden_session");
+}
