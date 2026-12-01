@@ -213,9 +213,21 @@ pub fn unique_name(
                 }
             }
         };
-        let mut shortened = stem.to_string();
-        while shortened.len() + suffix.len() + ext.len() > 255 {
-            shortened.pop();
+        // Keep the extension only while at least the stem's first character still fits beside it
+        // and the suffix. A pathologically long extension (a hostile Content-Disposition) is
+        // otherwise truncated together with the stem, so the shortening below always terminates.
+        let room = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len() + ext.len());
+        let keep_ext = room > 0 && stem.chars().next().is_none_or(|c| c.len_utf8() <= room);
+        let (base, ext) = if keep_ext {
+            (stem, ext.as_str())
+        } else {
+            (desired.as_str(), "")
+        };
+        let mut shortened = base.to_string();
+        while shortened.len() + suffix.len() + ext.len() > MAX_FILE_NAME_BYTES {
+            if shortened.pop().is_none() {
+                break;
+            }
         }
         let candidate = format!("{shortened}{suffix}{ext}");
         if !taken(&candidate) {
@@ -245,6 +257,50 @@ mod tests {
         let o = SanitizeOptions::default();
         assert_eq!(o.max_bytes, 255);
         assert_eq!(o.fallback, "download");
+    }
+
+    /// Runs `unique_name` on a worker thread so a regression to an endless loop fails the test
+    /// instead of hanging the suite.
+    fn unique_name_within_timeout(desired: &str, taken: Vec<String>) -> FsResult<String> {
+        let desired = desired.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let is_taken = move |n: &str| taken.iter().any(|t| t == n);
+            let _ = tx.send(unique_name(
+                &desired,
+                &is_taken,
+                CollisionStrategy::Counter,
+                false,
+            ));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("unique_name did not return within 10 s")
+    }
+
+    #[test]
+    fn unique_name_counts_before_the_extension() {
+        let name = unique_name_within_timeout("file.txt", vec!["file.txt".into()]).unwrap();
+        assert_eq!(name, "file (1).txt");
+    }
+
+    #[test]
+    fn unique_name_terminates_when_the_extension_leaves_no_room_for_the_suffix() {
+        // 255 bytes: a one-byte stem and a 254-byte extension. " (1)" plus the extension alone
+        // exceeds 255 bytes, so the stem cannot absorb the suffix.
+        let desired = format!("a.{}", "x".repeat(253));
+        let name = unique_name_within_timeout(&desired, vec![desired.clone()]).unwrap();
+        assert_ne!(name, desired);
+        assert!(name.len() <= 255, "{} bytes", name.len());
+        assert!(name.ends_with(" (1)"), "{name}");
+    }
+
+    #[test]
+    fn unique_name_terminates_when_a_multibyte_stem_cannot_fit() {
+        // The extension leaves exactly one byte for the stem, but its first char is two bytes.
+        let desired = format!("é.{}", "x".repeat(250));
+        let name = unique_name_within_timeout(&desired, vec![desired.clone()]).unwrap();
+        assert!(name.len() <= 255, "{} bytes", name.len());
+        assert!(name.starts_with('é') && name.ends_with(" (1)"), "{name}");
     }
 
     #[test]
