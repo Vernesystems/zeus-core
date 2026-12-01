@@ -54,6 +54,18 @@ jobs:
         run: |
           cargo run -p zeus-types --example gen_schemas --locked
           git diff --exit-code -- schemas
+      # zeus-http offers embedders a build without its reqwest transport; keep that configuration
+      # compiling and lint-clean, since --all-features alone never builds it.
+      - name: zeus-http without default features
+        if: runner.os == 'Linux'
+        run: cargo clippy -p zeus-http --no-default-features --all-targets --locked -- -D warnings
+
+  forbidden-patterns:
+    name: Project invariants (no telemetry, cookie databases or evasion)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh scripts/forbidden-patterns.sh
 
   msrv:
     name: MSRV 1.90
@@ -65,7 +77,8 @@ jobs:
         with:
           key: msrv
       # rust-toolchain.toml pins the development toolchain; the override selects the MSRV for this job.
-      - run: cargo +1.90.0 check --workspace --all-features --locked
+      # --all-targets also compiles tests, examples and benches, so the MSRV claim covers them.
+      - run: cargo +1.90.0 check --workspace --all-features --all-targets --locked
 
   fixtures:
     name: Spec fixtures match zeus docs/spec

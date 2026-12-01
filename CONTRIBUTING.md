@@ -7,7 +7,7 @@ Thank you for helping. Zeus is pre-alpha; the most valuable contributions right 
 - **Developer Certificate of Origin.** Every commit needs a sign-off (`git commit -s`), which adds `Signed-off-by: Your Name <you@example.com>` and certifies the statement at <https://developercertificate.org/>. There is no CLA.
 - **Contracts first.** Behaviour that crosses a process boundary or is stored is specified in the `zeus` repository (`docs/spec`). If code and spec disagree, the prose of the spec wins; fix the spec in the same pull request when the spec is wrong, and say so in the description. Wire types change only together with the schemas (`spec-fixtures/` is a copy: refresh it with `node scripts/sync-spec-fixtures.mjs`).
 - **Security-sensitive changes** (anything touching sessions, redaction, paths, framing, the journal or the audit log) need a test that fails without the change and a note on which invariant it protects.
-- **No telemetry, no cookie-database access, no evasion features.** These are project invariants; CI greps for the forbidden patterns.
+- **No telemetry, no cookie-database access, no evasion features.** These are project invariants; CI greps for the forbidden patterns (`sh scripts/forbidden-patterns.sh`, which you can also run locally).
 - **No `todo!()` or `unimplemented!()`.** A body that is not written yet returns the crate's typed `NotImplemented` error. Skeleton modules carry `#![expect(unused_variables, ...)]`, which turns into a lint warning (an error under `-D warnings`) as soon as the module is complete, so the marker removes itself.
 - Be kind. See the [Code of Conduct](CODE_OF_CONDUCT.md).
 
