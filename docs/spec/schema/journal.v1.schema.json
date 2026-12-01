@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zeus.invalid/schema/journal.v1",
+  "title": "Zeus journal records v1",
+  "description": "Logical (JSON) form of the records stored in the redb journal. Normative text: docs/spec/03-journal-and-commit-protocol.md. Rows of the range tables are stored in a compact binary form but MUST round-trip to these shapes.",
+  "$defs": {
+    "FileId": {
+      "description": "Stable identity of an open file object, used to detect a replaced or swapped .zpart.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind", "dev", "ino"],
+          "properties": {
+            "kind": { "const": "unix" },
+            "dev": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+            "ino": { "type": "string", "pattern": "^[0-9]{1,20}$" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["kind", "volume_serial", "file_index"],
+          "properties": {
+            "kind": { "const": "windows" },
+            "volume_serial": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+            "file_index": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+          }
+        }
+      ]
+    },
+    "Meta": {
+      "description": "Single row in table meta, key \"store\".",
+      "type": "object",
+      "required": ["schema_version", "store_id", "created_at", "last_event_seq", "audit_cursor", "manifest_cursor", "audit_head"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "store_id": { "$ref": "https://zeus.invalid/schema/common#/$defs/Ulid" },
+        "created_at": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp" },
+        "created_by": { "type": "string", "maxLength": 64 },
+        "last_event_seq": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "audit_cursor": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Highest durable event seq already written to the audit log (outbox cursor)." },
+        "manifest_cursor": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Highest durable event seq already reflected in provenance manifests (outbox cursor)." },
+        "artifact_cursor": { "type": "integer", "minimum": 0, "maximum": 9007199254740991, "description": "Highest durable event seq already registered in the artifact store (outbox cursor, 13 section 7.5). Absent when the artifact store is disabled; never above audit_cursor." },
+        "audit_head": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["chain_id", "seq", "hash"],
+              "properties": {
+                "chain_id": { "$ref": "https://zeus.invalid/schema/common#/$defs/ChainId" },
+                "seq": { "type": "integer", "minimum": 1 },
+                "hash": { "$ref": "https://zeus.invalid/schema/common#/$defs/Hex256" }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "kill_switch": {
+          "description": "The kill-switch latch (07 section 8). Absent means never engaged. Written in the same transaction as the revocations and pauses it causes.",
+          "type": "object",
+          "required": ["engaged", "changed_at"],
+          "properties": {
+            "engaged": { "type": "boolean" },
+            "changed_at": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp" }
+          }
+        }
+      }
+    },
+    "FinalizeState": {
+      "type": "object",
+      "required": ["phase", "tmp_path", "dest_path", "file_id", "intent_at"],
+      "properties": {
+        "phase": { "enum": ["intent", "renamed"] },
+        "tmp_path": { "type": "string", "maxLength": 4096 },
+        "dest_path": { "type": "string", "maxLength": 4096 },
+        "file_id": { "$ref": "#/$defs/FileId" },
+        "intent_at": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp" }
+      }
+    },
+    "VerifyResult": {
+      "type": "object",
+      "required": ["size_bytes", "sha256", "blake3", "verified_at"],
+      "properties": {
+        "size_bytes": { "$ref": "https://zeus.invalid/schema/common#/$defs/Bytes" },
+        "sha256": { "$ref": "https://zeus.invalid/schema/common#/$defs/Hex256" },
+        "blake3": { "$ref": "https://zeus.invalid/schema/common#/$defs/Hex256" },
+        "detected_mime": { "type": ["string", "null"], "maxLength": 255 },
+        "verified_at": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp" },
+        "mtime_ms": { "type": "integer", "minimum": 0, "description": "Modification time (ms since the Unix epoch) of the data file when it was hashed. With size and file id it lets recovery skip a re-hash." }
+      }
+    },
+    "JobInternal": {
+      "description": "Engine-private state that is never exposed through any API.",
+      "type": "object",
+      "required": ["epoch", "dest_path", "zpart_path", "zpart_file_id", "total_bytes", "data_complete", "bound_validators", "range_support"],
+      "properties": {
+        "epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Incremented on every entry to probing. Range commits carrying a different epoch are rejected (invariant I5)."
+        },
+        "dest_path": { "type": "string", "maxLength": 4096 },
+        "zpart_path": { "type": "string", "maxLength": 4096 },
+        "zpart_file_id": { "oneOf": [{ "$ref": "#/$defs/FileId" }, { "type": "null" }] },
+        "total_bytes": { "oneOf": [{ "$ref": "https://zeus.invalid/schema/common#/$defs/Bytes" }, { "type": "null" }] },
+        "data_complete": { "type": "boolean", "description": "True once the committed ranges cover [0, total_bytes) (or EOF was reached for an unknown length)." },
+        "eof_size": { "oneOf": [{ "$ref": "https://zeus.invalid/schema/common#/$defs/Bytes" }, { "type": "null" }] },
+        "bound_validators": {
+          "$ref": "https://zeus.invalid/schema/domain#/$defs/Validators",
+          "description": "Validators of the representation the committed ranges were fetched from."
+        },
+        "range_support": { "enum": ["verified", "unsupported", "unknown"] },
+        "resume_recheck": { "enum": ["none", "tail", "full"], "default": "tail" },
+        "verify_result": { "oneOf": [{ "$ref": "#/$defs/VerifyResult" }, { "type": "null" }] },
+        "finalize": { "oneOf": [{ "$ref": "#/$defs/FinalizeState" }, { "type": "null" }] },
+        "retry_no_progress_since": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp", "description": "First failed attempt since the last durable data progress; bounds consecutive retry stall time across restart." },
+        "retry_counts": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 }, "description": "Consecutive bounded failure counters, reset after durable transfer progress." },
+        "last_state_seq": { "type": "integer", "minimum": 0, "description": "Sequence of this job's newest durable created/state event, updated in the same journal transaction. Zero is a legacy row without a recorded cursor." },
+        "os_metadata": { "type": "array", "uniqueItems": true, "items": { "enum": ["zone_identifier", "quarantine_xattr", "where_froms", "xdg_origin_url", "xdg_referrer_url"] }, "description": "Only provenance attributes successfully written to the finalized file." },
+        "url_secret_stored": { "type": "boolean", "description": "True when spec.url carries a query string that is persisted verbatim (needed to resume)." }
+      }
+    },
+    "JobRecord": {
+      "description": "Value of table jobs, key = job id.",
+      "type": "object",
+      "required": ["schema", "job", "internal"],
+      "properties": {
+        "schema": { "const": 1 },
+        "job": { "$ref": "https://zeus.invalid/schema/domain#/$defs/Job" },
+        "internal": { "$ref": "#/$defs/JobInternal" }
+      }
+    },
+    "RangeRow": {
+      "description": "Row of table ranges. Key (job_id, start) ascending; value (end, epoch). Half-open [start, end).",
+      "type": "object",
+      "required": ["job_id", "start", "end", "epoch"],
+      "properties": {
+        "job_id": { "$ref": "https://zeus.invalid/schema/common#/$defs/JobId" },
+        "start": { "$ref": "https://zeus.invalid/schema/common#/$defs/Bytes" },
+        "end": { "$ref": "https://zeus.invalid/schema/common#/$defs/Bytes" },
+        "epoch": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "UnitCrcRow": {
+      "description": "Row of table unit_crc (optional). Key (job_id, offset); value (length, crc32c). One row per commit unit, never coalesced.",
+      "type": "object",
+      "required": ["job_id", "offset", "length", "crc32c"],
+      "properties": {
+        "job_id": { "$ref": "https://zeus.invalid/schema/common#/$defs/JobId" },
+        "offset": { "$ref": "https://zeus.invalid/schema/common#/$defs/Bytes" },
+        "length": { "type": "integer", "minimum": 1 },
+        "crc32c": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+      }
+    },
+    "IdempotencyRow": {
+      "description": "Row of table idempotency, key (client_id, key). client_id is the daemon API credential id; the stored outcome is returned on a replay (00 section 5.4, 05 section 12).",
+      "type": "object",
+      "required": ["client_id", "key", "request_hash", "created_at", "expires_at"],
+      "properties": {
+        "client_id": { "type": "string", "maxLength": 128 },
+        "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "request_hash": { "$ref": "https://zeus.invalid/schema/common#/$defs/Hex256" },
+        "method": { "description": "The method the key was used with (part of request_hash).", "type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$" },
+        "result": { "description": "The stored result object (with replayed false), or absent when a non-retryable error was stored.", "type": "object" },
+        "error": { "description": "The stored non-retryable error, when the call failed.", "$ref": "https://zeus.invalid/schema/common#/$defs/ErrorEnvelope" },
+        "job_id": { "description": "Informational: the first job a jobs.enqueue created.", "$ref": "https://zeus.invalid/schema/common#/$defs/JobId" },
+        "created_at": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp" },
+        "expires_at": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp" }
+      }
+    },
+    "ApprovalDecisionRow": {
+      "description": "Private decision record keyed by approval_id in approval_decisions. Written in the same transaction as the terminal approval, grants and events; never projected to public event payloads.",
+      "$ref": "https://zeus.invalid/schema/approvals.v1#/$defs/DecisionRecord"
+    },
+    "ReservationRow": {
+      "description": "Row of table reservations, key = normalised destination path (case-folded on case-insensitive file systems). Guarantees two jobs never target one final path.",
+      "type": "object",
+      "required": ["path_key", "job_id", "created_at"],
+      "properties": {
+        "path_key": { "type": "string", "maxLength": 4096 },
+        "job_id": { "$ref": "https://zeus.invalid/schema/common#/$defs/JobId" },
+        "created_at": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp" }
+      }
+    },
+    "InvalidationRow": {
+      "description": "Row of table invalidations (append-only audit of range-set shrinkage; invariant I3).",
+      "type": "object",
+      "required": ["job_id", "at", "epoch", "reason", "dropped_bytes"],
+      "properties": {
+        "job_id": { "$ref": "https://zeus.invalid/schema/common#/$defs/JobId" },
+        "at": { "$ref": "https://zeus.invalid/schema/common#/$defs/Timestamp" },
+        "epoch": { "type": "integer", "minimum": 0 },
+        "reason": { "enum": ["validator_changed", "range_unsupported", "integrity_restart", "file_replaced", "file_truncated", "tail_check_failed", "overlap_check_failed", "user_request"] },
+        "dropped_bytes": { "$ref": "https://zeus.invalid/schema/common#/$defs/Bytes" }
+      }
+    }
+  }
+}

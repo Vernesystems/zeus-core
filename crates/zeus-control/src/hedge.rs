@@ -73,8 +73,8 @@ impl P2Quantile {
         } else {
             (0..4).find(|&i| value < q[i + 1]).unwrap_or(3)
         };
-        for i in cell + 1..5 {
-            self.positions[i] += 1.0;
+        for position in self.positions.iter_mut().skip(cell + 1) {
+            *position += 1.0;
         }
         for i in 0..5 {
             self.desired[i] += self.increments[i];

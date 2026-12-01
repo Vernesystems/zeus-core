@@ -27,6 +27,18 @@ async fn server(
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
 ) -> Server {
+    server_with(data, slow_first, active, peak, false).await
+}
+/// With `rendezvous`, each response holds its body until `peak` shows two responses active at once
+/// (at most 10 s), so a test of concurrency does not depend on how fast the host commits a second job.
+/// A serializing engine still never reaches two, and fails the test after the bounded wait.
+async fn server_with(
+    data: Arc<Vec<u8>>,
+    slow_first: bool,
+    active: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    rendezvous: bool,
+) -> Server {
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = HttpUrl::parse(&format!(
         "http://{}/payload.bin",
@@ -74,6 +86,13 @@ async fn server(
                 }
                 let n = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(n, Ordering::SeqCst);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while rendezvous
+                    && peak.load(Ordering::SeqCst) < 2
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 let mut counted = true;
                 let body = &data[start as usize..end as usize];
                 for (i, part) in body.chunks(64 * 1024).enumerate() {
@@ -227,8 +246,8 @@ async fn unrelated_origins_do_not_share_one_global_connection_slot() {
     let data = Arc::new(vec![37; 3 << 20]);
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let a = server(data.clone(), false, active.clone(), peak.clone()).await;
-    let b = server(data.clone(), false, active, peak.clone()).await;
+    let a = server_with(data.clone(), false, active.clone(), peak.clone(), true).await;
+    let b = server_with(data.clone(), false, active, peak.clone(), true).await;
     let dir = TempDir::new().unwrap();
     let engine = engine(&dir, 1, 4, 8 << 20, true, false).await;
     let x = enqueue(&engine, a.url.clone(), &data, "a.bin", 4).await;

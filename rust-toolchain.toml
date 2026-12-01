@@ -1,6 +1,7 @@
 # The minimum supported Rust version (1.90) is declared in Cargo.toml (`rust-version`) and checked in CI
-# on a pinned 1.90 job. Developers use whatever stable toolchain they have installed.
+# on a pinned 1.90 job. Development and CI use this exact release, so a new stable cannot fail
+# clippy -D warnings unannounced; raise it deliberately, together with the CI workflows.
 [toolchain]
-channel = "stable"
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
