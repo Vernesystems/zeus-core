@@ -636,12 +636,15 @@ impl ArtifactStore {
             self.fs.remove_file(&tmp)?;
             return self.register(&mut state, record, key.map(str::to_owned), false, evidence);
         }
-        if self
-            .config
-            .quota_bytes
-            .is_some_and(|q| state.present_bytes().saturating_add(digests.size_bytes) > q)
-        {
-            self.collect_locked(&mut state, true, 10_000)?;
+        if let Some(needed) = self.config.quota_bytes.and_then(|q| {
+            state
+                .present_bytes()
+                .saturating_add(digests.size_bytes)
+                .checked_sub(q)
+                .filter(|n| *n > 0)
+        }) {
+            // Evict only as many least-recently-used objects as the new object needs.
+            self.collect_locked(&mut state, true, 10_000, Some(needed))?;
             if self
                 .config
                 .quota_bytes
@@ -1147,9 +1150,18 @@ impl ArtifactStore {
     pub fn collect_step(&self, quota_pressure: bool, limit: usize) -> Result<u64> {
         let _guard = self.guard()?;
         let mut state = self.load()?;
-        self.collect_locked(&mut state, quota_pressure, limit)
+        self.collect_locked(&mut state, quota_pressure, limit, None)
     }
-    fn collect_locked(&self, state: &mut IndexState, pressure: bool, limit: usize) -> Result<u64> {
+    /// Removes collectable objects, least recently used first. With `free_target`, stops as soon as
+    /// at least that many bytes are freed, and removes nothing when every candidate together would
+    /// still not free enough (the caller then fails with `QuotaExceeded` without losing content).
+    fn collect_locked(
+        &self,
+        state: &mut IndexState,
+        pressure: bool,
+        limit: usize,
+        free_target: Option<u64>,
+    ) -> Result<u64> {
         self.ensure_internal(&self.root.join("objects"))?;
         let protected = self.protected(state);
         let now = self.clock.now();
@@ -1168,6 +1180,17 @@ impl ArtifactStore {
             .collect();
         candidates.sort_by_key(|(_, o)| (o.last_access_at, o.created_at));
         candidates.truncate(limit.min(10_000));
+        if let Some(target) = free_target {
+            let mut freed = 0u64;
+            let enough = candidates
+                .iter()
+                .position(|(_, o)| {
+                    freed = freed.saturating_add(o.size_bytes);
+                    freed >= target
+                })
+                .map_or(0, |last| last + 1);
+            candidates.truncate(enough);
+        }
         if candidates.is_empty() {
             return Ok(0);
         }
