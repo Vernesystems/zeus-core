@@ -31,7 +31,8 @@ pub mod trash;
 pub use directory::{DirectoryCap, RenameSource, opened_file_metadata};
 pub use error::{FsError, FsFault, FsResult, classify_io};
 pub use fs::{
-    DataFile, DirEntryInfo, FileMeta, Filesystem, PreallocOutcome, RealFs, ZPART_SUFFIX, zpart_path,
+    DataFile, DirEntryInfo, FileMeta, Filesystem, MAX_DOWNLOAD_NAME_BYTES, PreallocOutcome, RealFs,
+    ZPART_SUFFIX, zpart_path,
 };
 pub use names::{
     CollisionStrategy, SanitizeOptions, SanitizeReason, SanitizedName, sanitize_filename,

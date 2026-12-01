@@ -600,3 +600,41 @@ async fn concurrent_workflow_jobs_cannot_commit_past_the_shared_run_budget() {
     assert_eq!(replay.job.id, a.id);
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_server_filenames_leave_room_for_the_partial_file() {
+    let data = b"long name payload".to_vec();
+    let server = server(
+        data.clone(),
+        Arc::new(Mutex::new("\"long\"".into())),
+        false,
+        false,
+    )
+    .await;
+    let dir = TempDir::new().unwrap();
+    let engine = engine(&dir).await;
+    let mut paths = vec![];
+    // The second job collides with the first and gets a " (1)" suffix: it must still fit too.
+    for key in ["long-name-1", "long-name-2"] {
+        let mut req = request(server.url.clone(), &data);
+        req.spec.idempotency_key = Some(key.into());
+        // 255 bytes: the longest name a job spec accepts.
+        req.spec.filename = Some(format!("{}.bin", "a".repeat(251)));
+        let id = engine.enqueue(req).await.expect("enqueue").job.id;
+        let job = complete(&engine, id).await;
+        assert_eq!(job.state, JobState::Completed, "{:?}", job.error);
+        let path = std::path::PathBuf::from(job.result.unwrap().path);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.len() + zeus_fs::ZPART_SUFFIX.len() <= 255,
+            "{} bytes",
+            name.len()
+        );
+        assert!(name.ends_with(".bin"), "{name}");
+        paths.push(name);
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert!(paths[1].ends_with(" (1).bin"), "{}", paths[1]);
+    engine.shutdown().await.unwrap();
+}

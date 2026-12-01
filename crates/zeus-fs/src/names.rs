@@ -61,6 +61,18 @@ impl Default for SanitizeOptions {
     }
 }
 
+impl SanitizeOptions {
+    /// Options for a download destination: at most [`crate::MAX_DOWNLOAD_NAME_BYTES`], so the
+    /// `<name>.zpart` data file beside it still fits the 255-byte limit.
+    #[must_use]
+    pub fn download() -> Self {
+        Self {
+            max_bytes: crate::fs::MAX_DOWNLOAD_NAME_BYTES,
+            ..Self::default()
+        }
+    }
+}
+
 /// A sanitised name and what changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedName {
@@ -301,6 +313,25 @@ mod tests {
         let name = unique_name_within_timeout(&desired, vec![desired.clone()]).unwrap();
         assert!(name.len() <= 255, "{} bytes", name.len());
         assert!(name.starts_with('é') && name.ends_with(" (1)"), "{name}");
+    }
+
+    #[test]
+    fn download_names_leave_room_for_the_partial_file() {
+        for raw in [
+            "a".repeat(300),
+            format!("{}.tar.zst", "b".repeat(300)),
+            "é".repeat(200),
+        ] {
+            let name = sanitize_filename(&raw, &SanitizeOptions::download())
+                .unwrap()
+                .name;
+            let partial = crate::zpart_path(std::path::Path::new(&name));
+            assert!(
+                crate::directory::validate_filename(partial.as_os_str()).is_ok(),
+                "{} + .zpart is not a valid name",
+                name.len()
+            );
+        }
     }
 
     #[test]
