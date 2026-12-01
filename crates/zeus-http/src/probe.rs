@@ -231,9 +231,45 @@ impl Prober for HttpProber {
                 value(&response.headers, "content-length").and_then(|v| v.parse().ok()),
             )
         } else if status == 416
+            && request.resume.is_none()
             && value(&response.headers, "content-range").as_deref() == Some("bytes */0")
         {
             (RangeSupport::Unsupported, Some(0))
+        } else if let (416, Some(resume)) = (status, &request.resume) {
+            // Rule D10: a resume past the end is answered `416 bytes */<total>`. That total decides
+            // between "nothing left to fetch" and "the resource changed".
+            let total = match value(&response.headers, "content-range")
+                .map(|cr| crate::parse::parse_content_range(&cr))
+            {
+                Some(Ok(crate::parse::ContentRange::Unsatisfied { total })) => total,
+                _ => {
+                    return Err(HttpError::Invalid(
+                        "416 without an unsatisfied Content-Range",
+                    ));
+                }
+            };
+            if resume.total_bytes.is_some_and(|expected| expected != total) || total < resume.start
+            {
+                return Err(failure(
+                    codes::INTEGRITY_RESOURCE_CHANGED,
+                    "resource length changed",
+                ));
+            }
+            if total != resume.start {
+                // The server calls a range inside the resource unsatisfiable.
+                return Err(HttpError::Invalid("416 for a satisfiable resume range"));
+            }
+            // Complete only when the same representation vouches for the committed bytes; a
+            // missing or different validator cannot, and costs a clean restart instead.
+            if !resume.bound_validators.is_strongly_identified() {
+                return Err(failure(
+                    codes::INTEGRITY_RESOURCE_CHANGED,
+                    "resume without strong validator requires a clean restart",
+                ));
+            }
+            compare_validators(&resume.bound_validators, &seen)?;
+            body_offset = total;
+            (RangeSupport::Verified, Some(total))
         } else {
             return Err(HttpError::Invalid("unexpected probe response"));
         };
