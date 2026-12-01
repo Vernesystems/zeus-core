@@ -42,8 +42,12 @@ impl Default for PlanParams {
     }
 }
 
-/// Plans pending segments covering exactly the uncommitted bytes of `[0, total)`, ordered by start.
-/// Committed ranges are never planned again.
+/// Plans the pending segments of `[0, total)`, ordered by start.
+///
+/// With range support and a known total, the segments cover exactly the uncommitted bytes, so
+/// committed ranges are never planned again. Otherwise the bytes can only arrive as one sequential
+/// stream, so a single segment runs from the first uncommitted byte to the end (the stream rewrites
+/// any committed ranges after that point with the same content). A fully committed file plans nothing.
 pub fn plan_segments(params: &PlanParams, committed: &RangeSet) -> Result<Vec<Segment>> {
     if params.max_connections == 0
         || params.min_segment_bytes == 0
@@ -53,17 +57,27 @@ pub fn plan_segments(params: &PlanParams, committed: &RangeSet) -> Result<Vec<Se
     }
     let total = params.total.unwrap_or(zeus_types::limits::MAX_SAFE_INTEGER);
     let gaps = committed.uncovered(total);
+    if !(params.range_support && params.total.is_some()) {
+        // A gap always starts below `total`, so the range is well formed.
+        return Ok(gaps
+            .first()
+            .map(|first| {
+                vec![Segment::pending(
+                    0,
+                    ByteRange {
+                        start: first.start,
+                        end: total,
+                    },
+                )]
+            })
+            .unwrap_or_default());
+    }
     let mut result = Vec::new();
     let size = params
         .segment_bytes
         .clamp(params.min_segment_bytes, params.max_segment_bytes);
     for gap in gaps {
-        let pieces = if params.range_support && params.total.is_some() {
-            slice_range(gap, size)?
-        } else {
-            vec![gap]
-        };
-        for range in pieces {
+        for range in slice_range(gap, size)? {
             let index = u32::try_from(result.len())
                 .map_err(|_| ControlError::invalid("plan", "too many segments"))?;
             result.push(Segment::pending(index, range));
@@ -182,5 +196,58 @@ mod runtime_tests {
             covered.insert(segment.range().unwrap());
         }
         assert_eq!(covered.covered_bytes(), 35);
+    }
+}
+
+#[cfg(test)]
+mod streaming_plan_tests {
+    use super::*;
+
+    fn committed(ranges: &[(u64, u64)]) -> RangeSet {
+        let mut set = RangeSet::new();
+        for &(start, end) in ranges {
+            set.insert(ByteRange::new(start, end).unwrap());
+        }
+        set
+    }
+    fn spans(plan: &[Segment]) -> Vec<(u32, u64, u64)> {
+        plan.iter().map(|s| (s.index, s.start, s.end)).collect()
+    }
+    fn params(total: Option<u64>, range_support: bool) -> PlanParams {
+        PlanParams {
+            total,
+            range_support,
+            segment_bytes: 8,
+            min_segment_bytes: 1,
+            max_segment_bytes: 8,
+            ..PlanParams::default()
+        }
+    }
+
+    #[test]
+    fn without_range_support_one_segment_streams_from_the_first_gap() {
+        let done = committed(&[(10, 20)]);
+        let plan = plan_segments(&params(Some(35), false), &done).unwrap();
+        assert_eq!(spans(&plan), [(0, 0, 35)]);
+        let done = committed(&[(0, 10), (20, 25)]);
+        let plan = plan_segments(&params(Some(35), false), &done).unwrap();
+        assert_eq!(spans(&plan), [(0, 10, 35)]);
+    }
+
+    #[test]
+    fn an_unknown_length_is_one_streaming_segment() {
+        let done = committed(&[(0, 4), (10, 20)]);
+        let plan = plan_segments(&params(None, true), &done).unwrap();
+        assert_eq!(spans(&plan), [(0, 4, zeus_types::limits::MAX_SAFE_INTEGER)]);
+    }
+
+    #[test]
+    fn a_complete_file_plans_nothing_even_without_range_support() {
+        let done = committed(&[(0, 35)]);
+        assert!(
+            plan_segments(&params(Some(35), false), &done)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
