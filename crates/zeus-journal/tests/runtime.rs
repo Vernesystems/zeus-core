@@ -378,3 +378,57 @@ fn receipt_retention_tracks_job_lifetime_and_binds_method() {
     assert!(txn.idempotency("client", "download").unwrap().is_none());
     txn.commit().unwrap();
 }
+
+#[test]
+fn stall_window_restarts_after_waits_but_keeps_running_across_retry_timers() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = open(&dir.path().join("stall.redb"));
+    let r = record(dir.path());
+    let id = r.id();
+    journal.create_job(&r, None, vec![]).unwrap();
+    let at = |hours: i64| Timestamp::UNIX_EPOCH.saturating_add_ms(hours as u64 * 3_600_000);
+    let step = |name: &'static str, trigger, cause, now: Timestamp| {
+        journal
+            .apply_transition(
+                TransitionRequest {
+                    job_id: id,
+                    transition: name,
+                    trigger,
+                    cause,
+                    actor: Actor::engine(),
+                    now,
+                    events_before: vec![],
+                    events_after: vec![],
+                },
+                &mut |r| {
+                    if name == "S21" {
+                        // What the engine's retry scheduling records.
+                        r.internal.retry_no_progress_since = Some(now);
+                        r.job.retry.next_attempt_at = Some(now);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        journal
+            .job(id)
+            .unwrap()
+            .unwrap()
+            .internal
+            .retry_no_progress_since
+    };
+    use StateCause as C;
+    use TransitionActor as A;
+    step("S03", A::Engine, C::Scheduler, at(0));
+    step("S10", A::Engine, C::ProbeOk, at(0));
+    assert_eq!(step("S21", A::Engine, C::Error, at(0)), Some(at(0)));
+    // The retry timer is part of the stall being measured: the window keeps its start.
+    assert_eq!(step("S60", A::System, C::RetryTimer, at(1)), Some(at(0)));
+    step("S03", A::Engine, C::Scheduler, at(1));
+    step("S10", A::Engine, C::ProbeOk, at(1));
+    // Startup recovery after downtime starts a new window.
+    assert_eq!(step("S95", A::System, C::Recovered, at(30)), Some(at(30)));
+    // So does resuming after a pause.
+    step("S05", A::Client, C::UserRequest, at(30));
+    assert_eq!(step("S50", A::Client, C::UserRequest, at(60)), Some(at(60)));
+}
