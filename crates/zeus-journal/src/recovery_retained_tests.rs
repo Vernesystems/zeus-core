@@ -228,3 +228,62 @@ fn pending_jobs_share_one_budget_and_unprocessed_receipts_remain_held_on_restart
     assert_eq!(std::fs::read(part).unwrap(), b"original");
     assert!(!dest.exists());
 }
+
+#[test]
+fn foreign_destination_without_rename_fails_only_that_job_and_recovery_continues() {
+    for overwrite in [Overwrite::Fail, Overwrite::Replace] {
+        let (dir, journal, context) = fixture();
+        let (mut blocked, part, dest) = pending(dir.path(), &journal, &context, "blocked");
+        blocked.job.spec.overwrite = Some(overwrite);
+        journal.transact(|t| t.put_job(&blocked)).unwrap();
+        // Someone else's file appeared at the destination while the verified part is intact.
+        std::fs::write(&dest, b"foreign").unwrap();
+        let (other, ..) = pending(dir.path(), &journal, &context, "other");
+
+        let summary = recover(&journal, &context).expect("startup recovery must not abort");
+        assert_eq!((summary.jobs_recovered, summary.jobs_failed), (1, 1));
+
+        // The blocked job is held for review; nothing on disk is touched.
+        let after = journal.job(blocked.id()).unwrap().unwrap();
+        unchanged_receipt(&blocked, &after);
+        assert!(after.job.error.is_some());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"foreign");
+        assert_eq!(std::fs::read(&part).unwrap(), b"original");
+        // The other job still finished.
+        assert_eq!(
+            journal.job(other.id()).unwrap().unwrap().job.state,
+            JobState::Completed
+        );
+        // A second startup leaves the held receipt alone and succeeds again.
+        recover(&journal, &context).expect("second startup must not abort");
+        assert_eq!(
+            journal.job(blocked.id()).unwrap().unwrap().job.state,
+            JobState::Failed
+        );
+    }
+}
+
+#[test]
+fn receipt_without_verification_fails_only_that_job() {
+    let (dir, journal, context) = fixture();
+    let (mut damaged, part, dest) = pending(dir.path(), &journal, &context, "damaged");
+    damaged.internal.verify_result = None;
+    journal.transact(|t| t.put_job(&damaged)).unwrap();
+    let (other, ..) = pending(dir.path(), &journal, &context, "other");
+
+    let summary = recover(&journal, &context).expect("startup recovery must not abort");
+    assert_eq!((summary.jobs_recovered, summary.jobs_failed), (1, 1));
+    let after = journal.job(damaged.id()).unwrap().unwrap();
+    assert_eq!(after.job.state, JobState::Failed);
+    assert_eq!(
+        after.job.error.unwrap().code.as_str(),
+        codes::JOURNAL_CORRUPT
+    );
+    assert_eq!(after.internal.finalize, damaged.internal.finalize);
+    assert_eq!(std::fs::read(&part).unwrap(), b"original");
+    assert!(!dest.exists());
+    assert_eq!(
+        journal.job(other.id()).unwrap().unwrap().job.state,
+        JobState::Completed
+    );
+}
