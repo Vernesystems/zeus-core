@@ -62,29 +62,9 @@ fn leaf(name: &OsStr) -> FsResult<()> {
     {
         return Err(FsError::InvalidName("a plain file name is required"));
     }
-    let stem = b
-        .split(|x| *x == b'.')
-        .next()
-        .unwrap_or(b"")
-        .trim_ascii_end();
-    if [
-        b"CON".as_slice(),
-        b"PRN",
-        b"AUX",
-        b"NUL",
-        b"CONIN$",
-        b"CONOUT$",
-    ]
-    .iter()
-    .any(|s| stem.eq_ignore_ascii_case(s))
-        || (stem.len() == 4
-            && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"))
-            && matches!(stem[3], b'1'..=b'9'))
-        || name.to_str().is_some_and(|s| {
-            let stem = s.split('.').next().unwrap_or("").to_uppercase();
-            ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"].contains(&stem.as_str())
-        })
-    {
+    // Device names are ASCII plus three superscript digits, so a lossy view of a non-UTF-8 name
+    // cannot produce a false match.
+    if crate::names::is_reserved_device_name(&name.to_string_lossy()) {
         return Err(FsError::InvalidName("reserved device name"));
     }
     if Path::new(name).components().count() != 1 {
