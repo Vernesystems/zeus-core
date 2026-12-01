@@ -588,23 +588,33 @@ impl ErrorEnvelope {
     /// Attaches `details`. Dropped (replaced by a marker) when it would exceed 8 KiB serialised.
     #[must_use]
     pub fn with_details(mut self, details: Map<String, Value>) -> Self {
-        let size = serde_json::to_vec(&details).map_or(usize::MAX, |v| v.len());
-        self.details = if size <= MAX_ERROR_DETAILS_BYTES {
-            Some(details)
+        self.details = Some(if details_fit(&details) {
+            details
         } else {
-            let mut marker = Map::new();
-            marker.insert("details_dropped".into(), Value::Bool(true));
-            Some(marker)
-        };
+            dropped_marker()
+        });
         self
     }
 
-    /// Attaches one `details` entry.
+    /// Attaches one `details` entry. When the entry would push `details` over 8 KiB serialised, it
+    /// is left out (any previous value for `key` is kept) and `details_dropped: true` is set; if
+    /// even the marker does not fit, the marker alone replaces `details`, as in
+    /// [`Self::with_details`]. The result always passes [`Self::validate`]'s size check.
     #[must_use]
     pub fn with_detail(mut self, key: &str, value: impl Into<Value>) -> Self {
-        self.details
-            .get_or_insert_with(Map::new)
-            .insert(key.to_owned(), value.into());
+        let mut details = self.details.take().unwrap_or_default();
+        let previous = details.insert(key.to_owned(), value.into());
+        if !details_fit(&details) {
+            match previous {
+                Some(old) => details.insert(key.to_owned(), old),
+                None => details.remove(key),
+            };
+            details.insert("details_dropped".into(), Value::Bool(true));
+            if !details_fit(&details) {
+                details = dropped_marker();
+            }
+        }
+        self.details = Some(details);
         self
     }
 
@@ -634,6 +644,17 @@ impl ErrorEnvelope {
             _ => Ok(()),
         }
     }
+}
+
+fn details_fit(details: &Map<String, Value>) -> bool {
+    serde_json::to_vec(details).is_ok_and(|v| v.len() <= MAX_ERROR_DETAILS_BYTES)
+}
+
+/// The `details` that replace ones too large to carry.
+fn dropped_marker() -> Map<String, Value> {
+    let mut marker = Map::new();
+    marker.insert("details_dropped".into(), Value::Bool(true));
+    marker
 }
 
 impl fmt::Display for ErrorEnvelope {
@@ -789,5 +810,34 @@ mod tests {
                 format!("\"{}\"", class.as_str())
             );
         }
+    }
+
+    #[test]
+    fn with_detail_never_builds_an_envelope_over_the_details_limit() {
+        // One oversized entry is dropped; the small entries already there survive.
+        let env = ErrorEnvelope::from_code(codes::NM_TIMEOUT, "x")
+            .with_detail("status", 503)
+            .with_detail("body", "y".repeat(10_000));
+        assert!(env.validate().is_ok());
+        let details = env.details.as_ref().unwrap();
+        assert_eq!(details.get("status"), Some(&Value::from(503)));
+        assert!(details.get("body").is_none());
+        assert_eq!(details.get("details_dropped"), Some(&Value::Bool(true)));
+
+        // Details already at the limit: the marker alone replaces them, as with_details does.
+        let full = ErrorEnvelope::from_code(codes::NM_TIMEOUT, "x")
+            .with_detail("a", "z".repeat(MAX_ERROR_DETAILS_BYTES - 10))
+            .with_detail("b", "w");
+        assert!(full.validate().is_ok());
+
+        // Replacing an entry with an oversized value keeps the previous value.
+        let replaced = ErrorEnvelope::from_code(codes::NM_TIMEOUT, "x")
+            .with_detail("k", "small")
+            .with_detail("k", "v".repeat(10_000));
+        assert!(replaced.validate().is_ok());
+        assert_eq!(
+            replaced.details.unwrap().get("k"),
+            Some(&Value::from("small"))
+        );
     }
 }
