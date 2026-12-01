@@ -42,6 +42,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test
+        # Windows runners set TEMP to an 8.3 short path (C:\Users\RUNNER~1\...). Write roots are canonical long
+        # paths and RetainedFs refuses caller paths outside them, so tests need a long-form temporary directory.
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: cargo test --workspace --all-features --locked
       - name: Generated schemas are current
         if: runner.os == 'Linux'
