@@ -1,7 +1,7 @@
-# Required checks for the zeus-core engine workspace. The spec fixtures are copies of the zeus repository's
-# docs/spec (public), so the fixture job checks zeus out beside this repository: the branch with the same name
-# when it exists, otherwise the compatible revision pinned below. The downstream job builds the zeus app against this core change, because
-# the engine's public API is a contract with two consumers (ADR 0011 in the zeus repository).
+# Required checks for the zeus-core engine workspace. docs/spec is a public copy of the zeus repository's
+# docs/spec (see docs/spec/SOURCE.md), so the fixture job needs no access to the private app repository and
+# runs on fork pull requests. The zeus app builds against zeus-core main in its own repository (workflow
+# downstream-core.yml): daily, and after each merge here when ZEUS_DOWNSTREAM_DISPATCH_TOKEN is configured.
 name: CI
 
 on:
@@ -22,28 +22,6 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  app-ref:
-    name: Resolve zeus ref
-    runs-on: ubuntu-latest
-    outputs:
-      ref: ${{ steps.resolve.outputs.ref }}
-    steps:
-      - id: resolve
-        shell: bash
-        env:
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-          # Companion includes the specs copied by this fixture resynchronization and builds on Linux.
-          COMPANION_REF: 3d23d1821b7a6a0ac0b7efbbadd453c911f6f53e
-        run: |
-          set -euo pipefail
-          if git ls-remote --exit-code --heads https://github.com/ArefinAlter/zeus.git "$BRANCH" >/dev/null 2>&1; then
-            ref="$BRANCH"
-          else
-            ref="$COMPANION_REF"
-          fi
-          echo "zeus ref: $ref"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-
   rust:
     name: Rust (${{ matrix.os }})
     strategy:
@@ -53,7 +31,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      # Matches rust-toolchain.toml; a new stable release cannot fail clippy -D warnings unannounced.
+      - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -80,47 +59,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
-      # The checked-in rust-toolchain.toml selects stable; the override pins the MSRV for this job.
+      # rust-toolchain.toml pins the development toolchain; the override selects the MSRV for this job.
       - run: cargo +1.90.0 check --workspace --all-features --locked
 
   fixtures:
     name: Spec fixtures match zeus docs/spec
-    needs: app-ref
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-        with:
-          path: zeus-core
-      - uses: actions/checkout@v5
-        with:
-          repository: ArefinAlter/zeus
-          ref: ${{ needs.app-ref.outputs.ref }}
-          path: zeus
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - working-directory: zeus-core
-        run: node scripts/sync-spec-fixtures.mjs --check ../zeus
-
-  downstream:
-    name: zeus app builds against this core
-    needs: app-ref
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          path: zeus-core
-      - uses: actions/checkout@v5
-        with:
-          repository: ArefinAlter/zeus
-          ref: ${{ needs.app-ref.outputs.ref }}
-          path: zeus
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: zeus
-      - working-directory: zeus
-        run: cargo check --workspace --all-features --all-targets --locked
+      - run: node scripts/sync-spec-fixtures.mjs --check .
 
   deny:
     name: Dependencies, licenses and advisories
@@ -130,3 +80,23 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
+          # Installs the toolchain rust-toolchain.toml pins before cargo-deny runs in the action's container.
+          rust-version: "1.100.0"
+
+  notify-downstream:
+    name: Notify zeus of a core merge
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      # Runs only on pushes to main, never on fork pull requests. The token is a fine-grained PAT limited to
+      # Vernesystems/zeus (Contents: read and write), stored by the owner as a repository secret.
+      - name: Dispatch the zeus downstream build
+        env:
+          GH_TOKEN: ${{ secrets.ZEUS_DOWNSTREAM_DISPATCH_TOKEN }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::ZEUS_DOWNSTREAM_DISPATCH_TOKEN is not set; the zeus daily schedule covers the downstream build."
+            exit 0
+          fi
+          gh api repos/Vernesystems/zeus/dispatches -f event_type=zeus-core-main -f "client_payload[sha]=$SHA"
