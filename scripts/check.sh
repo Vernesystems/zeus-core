@@ -5,8 +5,8 @@ set -eu
 export CARGO_BUILD_JOBS
 cd "$(dirname "$0")/.."
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run -p zeus-types --example gen_schemas
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo run -p zeus-types --example gen_schemas --locked
 git diff --exit-code -- schemas
 if command -v cargo-deny >/dev/null 2>&1; then cargo deny check; fi

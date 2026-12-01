@@ -3,9 +3,21 @@
 $ErrorActionPreference = 'Stop'
 if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '3' }
 Set-Location (Join-Path $PSScriptRoot '..')
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run -p zeus-types --example gen_schemas
-git diff --exit-code -- schemas
-if (Get-Command cargo-deny -ErrorAction SilentlyContinue) { cargo deny check }
+
+# $ErrorActionPreference does not apply to native programs in Windows PowerShell 5.1, so every
+# step checks the exit code itself and stops the script with it, like `set -e` in check.sh.
+function Invoke-Step {
+    param([Parameter(Mandatory)][scriptblock] $Command)
+    & $Command
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "check.ps1: failed with exit code ${LASTEXITCODE}: $Command"
+        exit $LASTEXITCODE
+    }
+}
+
+Invoke-Step { cargo fmt --all --check }
+Invoke-Step { cargo clippy --workspace --all-targets --all-features --locked -- -D warnings }
+Invoke-Step { cargo test --workspace --all-features --locked }
+Invoke-Step { cargo run -p zeus-types --example gen_schemas --locked }
+Invoke-Step { git diff --exit-code -- schemas }
+if (Get-Command cargo-deny -ErrorAction SilentlyContinue) { Invoke-Step { cargo deny check } }
