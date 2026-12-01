@@ -130,7 +130,8 @@ pub trait WriteTxn: ReadTxn {
     ) -> JournalResult<Event>;
 
     /// Deletes events with `seq` at or below `through` (retention), never above
-    /// `min(audit_cursor, manifest_cursor)`.
+    /// `min(audit_cursor, manifest_cursor)`, nor above `artifact_cursor` once the artifact store is
+    /// enabled.
     fn prune_events(&mut self, through: EventSeq) -> JournalResult<u64>;
 
     /// Inserts or replaces a grant.
@@ -164,7 +165,8 @@ pub trait WriteTxn: ReadTxn {
     /// Advances the outbox cursors in `meta`; they never move backwards.
     fn set_cursors(&mut self, audit_cursor: u64, manifest_cursor: u64) -> JournalResult<()>;
 
-    /// Advance artifact registration after the audit outbox has committed.
+    /// Advance artifact registration after the audit outbox has committed. The first call marks the
+    /// artifact store as enabled; from then on `prune_events` never goes above this cursor either.
     fn set_artifact_cursor(&mut self, cursor: u64) -> JournalResult<()>;
 
     /// Commits durably. After `Ok`, everything is on stable storage. On `Err` the outcome may be

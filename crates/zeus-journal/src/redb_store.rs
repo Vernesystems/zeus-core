@@ -92,7 +92,7 @@ impl RedbStore {
                     last_event_seq: 0,
                     audit_cursor: 0,
                     manifest_cursor: 0,
-                    artifact_cursor: 0,
+                    artifact_cursor: None,
                     audit_head: None,
                 },
             )?,
@@ -434,7 +434,7 @@ impl WriteTxn for Txn {
             .get()
             .min(meta.audit_cursor)
             .min(meta.manifest_cursor)
-            .min(meta.artifact_cursor);
+            .min(meta.artifact_cursor.unwrap_or(u64::MAX));
         let mut removed = 0;
         for (key, event) in self.rows::<Event>("events")? {
             if event.seq.is_some_and(|s| s.get() <= cap) {
@@ -547,10 +547,10 @@ impl WriteTxn for Txn {
     }
     fn set_artifact_cursor(&mut self, cursor: u64) -> JournalResult<()> {
         let mut meta = self.meta()?;
-        if cursor < meta.artifact_cursor || cursor > meta.audit_cursor {
+        if meta.artifact_cursor.is_some_and(|c| cursor < c) || cursor > meta.audit_cursor {
             return Err(JournalError::Invariant("invalid artifact cursor"));
         }
-        meta.artifact_cursor = cursor;
+        meta.artifact_cursor = Some(cursor);
         self.put("meta", "store", &meta)
     }
     fn commit(self: Box<Self>) -> JournalResult<()> {
