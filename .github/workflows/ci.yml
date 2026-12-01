@@ -1,7 +1,7 @@
 # Required checks for the zeus-core engine workspace. docs/spec is a public copy of the zeus repository's
 # docs/spec (see docs/spec/SOURCE.md), so the fixture job needs no access to the private app repository and
-# runs on fork pull requests. The zeus app builds against zeus-core main in its own repository (workflow
-# downstream-core.yml): daily, and after each merge here when ZEUS_DOWNSTREAM_DISPATCH_TOKEN is configured.
+# runs on fork pull requests. The zeus app is built against zeus-core main in its own repository (workflow
+# downstream-core.yml, started by hand for large core changes after a local app build).
 name: CI
 
 on:
@@ -82,21 +82,3 @@ jobs:
           command: check
           # Installs the toolchain rust-toolchain.toml pins before cargo-deny runs in the action's container.
           rust-version: "1.100.0"
-
-  notify-downstream:
-    name: Notify zeus of a core merge
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    steps:
-      # Runs only on pushes to main, never on fork pull requests. The token is a fine-grained PAT limited to
-      # Vernesystems/zeus (Contents: read and write), stored by the owner as a repository secret.
-      - name: Dispatch the zeus downstream build
-        env:
-          GH_TOKEN: ${{ secrets.ZEUS_DOWNSTREAM_DISPATCH_TOKEN }}
-          SHA: ${{ github.sha }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::notice::ZEUS_DOWNSTREAM_DISPATCH_TOKEN is not set; the zeus daily schedule covers the downstream build."
-            exit 0
-          fi
-          gh api repos/Vernesystems/zeus/dispatches -f event_type=zeus-core-main -f "client_payload[sha]=$SHA"
