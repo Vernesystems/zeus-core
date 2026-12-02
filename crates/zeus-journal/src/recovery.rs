@@ -383,9 +383,16 @@ fn recover_finalization(
         return Ok(false);
     };
     let Some(verify) = &record.internal.verify_result else {
-        return Err(JournalError::Invariant(
-            "finalize intent lacks verification",
-        ));
+        // A damaged receipt is this job's problem: hold it for review, keep recovering the rest.
+        fail_finalization(
+            journal,
+            record,
+            ErrorEnvelope::from_code(
+                codes::JOURNAL_CORRUPT,
+                "Interrupted finalization has no verification result; files and receipt are preserved for review.",
+            ),
+        )?;
+        return Ok(true);
     };
     // Once the shared allowance is exhausted, do not open more candidate paths at all.
     if std::time::Instant::now() >= budget.deadline || verify.size_bytes > budget.remaining {
@@ -454,65 +461,16 @@ fn recover_finalization(
         fail_finalization(journal, record, error)?;
         return Ok(true);
     }
-    let mut target = dest.to_path_buf();
-    match action {
-        RecoveryAction::RepeatRename => {
-            context
-                .fs
-                .publish_opened(tmp, dest, file.as_ref())
-                .map_err(fs_error)?;
+    // A problem with this job's own files or overwrite policy fails only this job (files and
+    // receipt are kept for review); only a journal failure stops the whole startup recovery.
+    let target = match publish_recovered(journal, context, record, action, tmp, dest, &*file) {
+        Ok(target) => target,
+        Err(PublishError::Job(error)) => {
+            fail_finalization(journal, record, error)?;
+            return Ok(true);
         }
-        RecoveryAction::ContinueAfterRename => {}
-        RecoveryAction::PickNewName => {
-            if record.job.spec.overwrite() != Overwrite::Rename {
-                return Err(JournalError::Invariant(
-                    "foreign destination blocks finalization recovery",
-                ));
-            }
-            let parent = dest
-                .parent()
-                .ok_or(JournalError::Invariant("destination has no parent"))?;
-            let name = zeus_fs::unique_name(
-                &dest
-                    .file_name()
-                    .ok_or(JournalError::Invariant("destination has no name"))?
-                    .to_string_lossy(),
-                &|n| {
-                    context
-                        .fs
-                        .metadata(&parent.join(n))
-                        .map_or(true, |m| m.is_some())
-                },
-                zeus_fs::CollisionStrategy::Counter,
-                context.fs.is_case_insensitive(parent).map_err(fs_error)?,
-            )
-            .map_err(fs_error)?;
-            target = parent.join(name);
-            journal.transact(|t| {
-                let mut r = t
-                    .job(record.id())?
-                    .ok_or(JournalError::NotFound { what: "job" })?;
-                r.internal.dest_path = target.to_string_lossy().into_owned();
-                if let Some(f) = r.internal.finalize.as_mut() {
-                    f.dest_path = r.internal.dest_path.clone();
-                }
-                t.put_job(&r)
-            })?;
-            context
-                .fs
-                .publish_opened(tmp, &target, file.as_ref())
-                .map_err(fs_error)?;
-        }
-        RecoveryAction::Lost => unreachable!("handled before opening the candidate"),
-    }
-    context
-        .fs
-        .sync_dir(
-            target
-                .parent()
-                .ok_or(JournalError::Invariant("destination has no parent"))?,
-        )
-        .map_err(fs_error)?;
+        Err(PublishError::Journal(error)) => return Err(error),
+    };
     let now = journal.clock().now();
     let target = target.to_string_lossy().into_owned();
     // Normally the persisted state is finalizing; an interrupted older recovery may have queued it.
@@ -560,6 +518,99 @@ fn recover_finalization(
         },
     )?;
     Ok(true)
+}
+
+/// Why publishing a recovered file stopped.
+enum PublishError {
+    /// This job cannot be published (its paths, its overwrite policy, a file-system error on its
+    /// files): the job fails and recovery continues with the next one.
+    Job(zeus_types::ErrorEnvelope),
+    /// The journal itself failed: recovery stops.
+    Journal(JournalError),
+}
+
+impl From<JournalError> for PublishError {
+    fn from(error: JournalError) -> Self {
+        Self::Journal(error)
+    }
+}
+
+impl From<zeus_fs::FsError> for PublishError {
+    fn from(error: zeus_fs::FsError) -> Self {
+        use zeus_types::ToEnvelope;
+        Self::Job(error.to_envelope())
+    }
+}
+
+/// Moves the rechecked file into place as `action` requires and syncs the directory. Returns the
+/// path the file ended up at.
+fn publish_recovered(
+    journal: &Journal,
+    context: &RecoveryContext,
+    record: &JobRecord,
+    action: zeus_fs::finalize::RecoveryAction,
+    tmp: &std::path::Path,
+    dest: &std::path::Path,
+    file: &dyn zeus_fs::DataFile,
+) -> Result<PathBuf, PublishError> {
+    use zeus_fs::finalize::RecoveryAction;
+    use zeus_types::{ErrorEnvelope, Overwrite, codes};
+    let job_error =
+        |code, message: &str| PublishError::Job(ErrorEnvelope::from_code(code, message));
+    let parent = dest.parent().ok_or_else(|| {
+        job_error(
+            codes::FS_NAME_INVALID,
+            "Interrupted finalization has a destination without a parent directory; files and receipt are preserved for review.",
+        )
+    })?;
+    let mut target = dest.to_path_buf();
+    match action {
+        RecoveryAction::RepeatRename => context.fs.publish_opened(tmp, dest, file)?,
+        RecoveryAction::ContinueAfterRename => {}
+        RecoveryAction::PickNewName => {
+            // Another file now occupies the destination. Only `rename` may pick a new name;
+            // `fail` must not, and `replace` must not overwrite a file it never verified.
+            // Same code as an ordinary finalize that finds the destination taken.
+            if record.job.spec.overwrite() != Overwrite::Rename {
+                return Err(job_error(
+                    codes::FS_PERMISSION_DENIED,
+                    "Interrupted finalization found another file at the destination and the job does not allow renaming; files and receipt are preserved for review.",
+                ));
+            }
+            let desired = dest.file_name().ok_or_else(|| {
+                job_error(
+                    codes::FS_NAME_INVALID,
+                    "Interrupted finalization has a destination without a file name; files and receipt are preserved for review.",
+                )
+            })?;
+            let name = zeus_fs::unique_name(
+                &desired.to_string_lossy(),
+                &|n| {
+                    context
+                        .fs
+                        .metadata(&parent.join(n))
+                        .map_or(true, |m| m.is_some())
+                },
+                zeus_fs::CollisionStrategy::Counter,
+                context.fs.is_case_insensitive(parent)?,
+            )?;
+            target = parent.join(name);
+            journal.transact(|t| {
+                let mut r = t
+                    .job(record.id())?
+                    .ok_or(JournalError::NotFound { what: "job" })?;
+                r.internal.dest_path = target.to_string_lossy().into_owned();
+                if let Some(f) = r.internal.finalize.as_mut() {
+                    f.dest_path = r.internal.dest_path.clone();
+                }
+                t.put_job(&r)
+            })?;
+            context.fs.publish_opened(tmp, &target, file)?;
+        }
+        RecoveryAction::Lost => unreachable!("handled before opening the candidate"),
+    }
+    context.fs.sync_dir(parent)?;
+    Ok(target)
 }
 
 fn fail_finalization(

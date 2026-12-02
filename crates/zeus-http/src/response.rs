@@ -187,7 +187,9 @@ pub async fn send_following(
                 body_prefix: &prefix,
                 url_has_signing_params: url.url().query().is_some(),
                 signed_url_expired: None,
-                session_used: session.is_some(),
+                // `headers` attaches the material only to the binding's own origin, so after a
+                // cross-origin redirect (or for a CDN hint URL) this hop carried no session.
+                session_used: session.is_some_and(|b| b.origin == url.origin()),
                 requires_session: false,
                 expected_file: false,
             };

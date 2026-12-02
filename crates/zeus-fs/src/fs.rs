@@ -599,6 +599,11 @@ impl Filesystem for RealFs {
 /// Suffix of data files in progress (00 section 3).
 pub const ZPART_SUFFIX: &str = ".zpart";
 
+/// Longest final name (UTF-8 bytes) for a download destination: its `<name>.zpart` sibling must still
+/// fit the 255-byte component limit, or the data file cannot be created at all.
+pub const MAX_DOWNLOAD_NAME_BYTES: usize =
+    zeus_types::limits::MAX_FILE_NAME_BYTES - ZPART_SUFFIX.len();
+
 /// The data file path for a final path: `<final>.zpart` in the same directory, so the final rename is
 /// atomic on one file system (03 section 3.2).
 #[must_use]

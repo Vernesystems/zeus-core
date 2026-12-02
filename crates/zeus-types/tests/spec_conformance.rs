@@ -232,3 +232,44 @@ fn progress_example_matches_the_eta_formula() {
         p.eta_s
     );
 }
+
+#[test]
+fn surface_predicates_match_the_human_and_approving_surface_enums() {
+    use zeus_types::grant::Surface;
+    let schema = read_fixture_json("schema/approvals.v1.schema.json");
+    let names = |def: &str| -> BTreeSet<String> {
+        schema["$defs"][def]["enum"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{def} enum"))
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (human, approving) = (names("HumanSurface"), names("ApprovingSurface"));
+    for surface in [
+        Surface::ExtensionPopup,
+        Surface::ExtensionOptions,
+        Surface::ExtensionSidepanel,
+        Surface::ExtensionNotification,
+        Surface::Tui,
+        Surface::CliInteractive,
+        Surface::Gui,
+        Surface::OsNotification,
+        Surface::Mcp,
+        Surface::A2a,
+        Surface::Jsonrpc,
+    ] {
+        let name = serde_json::to_value(surface).unwrap();
+        let name = name.as_str().unwrap();
+        assert_eq!(
+            surface.is_trust_surface(),
+            human.contains(name),
+            "{name}: HumanSurface"
+        );
+        assert_eq!(
+            surface.is_approving_surface(),
+            approving.contains(name),
+            "{name}: ApprovingSurface"
+        );
+    }
+}

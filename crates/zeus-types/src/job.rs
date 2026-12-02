@@ -392,9 +392,15 @@ impl JobSpec {
         if self.extra_headers.len() > MAX_EXTRA_HEADERS_PER_JOB {
             return bad("more than 16 extra headers");
         }
+        // Header names are case-insensitive; the map keys are not.
+        let mut seen = std::collections::BTreeSet::new();
         for (name, value) in &self.extra_headers {
-            if !ALLOWED_EXTRA_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+            let lower = name.to_ascii_lowercase();
+            if !ALLOWED_EXTRA_HEADERS.contains(&lower.as_str()) {
                 return bad("extra header is not on the allow-list");
+            }
+            if !seen.insert(lower) {
+                return bad("extra header given more than once (names ignore case)");
             }
             if value.len() > 2048 || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
                 return bad("extra header value is too long or contains control characters");
@@ -883,6 +889,25 @@ mod tests {
         assert_eq!(s.max_connections, Some(8));
         assert_eq!(s.dest_dir.as_deref(), Some("/downloads"));
         assert_eq!(s.overwrite, Some(Overwrite::Rename));
+    }
+
+    #[test]
+    fn extra_headers_that_differ_only_in_case_are_rejected() {
+        let mut s = spec();
+        s.extra_headers.insert("Accept".into(), "a".into());
+        s.extra_headers.insert("accept".into(), "b".into());
+        let error = s.validate().unwrap_err();
+        assert!(
+            error.message.contains("more than once"),
+            "{}",
+            error.message
+        );
+        // One header in any case is still fine.
+        let mut s = spec();
+        s.extra_headers.insert("ACCEPT".into(), "a".into());
+        s.extra_headers
+            .insert("Accept-Language".into(), "en".into());
+        assert!(s.validate().is_ok());
     }
 
     #[test]

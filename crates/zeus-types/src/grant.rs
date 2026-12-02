@@ -61,14 +61,17 @@ pub enum Surface {
 }
 
 impl Surface {
-    /// True for surfaces permitted to approve or create lasting authority.
+    /// True for surfaces permitted to approve or create lasting authority (`ApprovingSurface` in
+    /// approvals.v1). Notification surfaces are excluded: they may only deny or engage the kill
+    /// switch (07 section 7.1).
     #[must_use]
     pub const fn is_approving_surface(self) -> bool {
-        self.is_trust_surface() && !matches!(self, Self::ExtensionNotification)
+        self.is_trust_surface()
+            && !matches!(self, Self::ExtensionNotification | Self::OsNotification)
     }
 
-    /// True for the surfaces that are trust surfaces: only a human can drive them (00 section 2).
-    /// MCP, A2A and raw JSON-RPC are never trust surfaces.
+    /// True for the surfaces that are trust surfaces: only a human can drive them (00 section 2),
+    /// matching `HumanSurface` in approvals.v1. MCP, A2A and raw JSON-RPC are never trust surfaces.
     #[must_use]
     pub const fn is_trust_surface(self) -> bool {
         matches!(
@@ -80,6 +83,7 @@ impl Surface {
                 | Self::Tui
                 | Self::CliInteractive
                 | Self::Gui
+                | Self::OsNotification
         )
     }
 }

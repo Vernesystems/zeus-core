@@ -120,9 +120,14 @@ pub fn redact_url(input: &str, mode: RedactMode) -> Redacted {
             RedactMode::Record => {
                 let mut kept = Vec::new();
                 for pair in q.split('&').filter(|p| !p.is_empty()) {
-                    let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-                    let name = decode_lossy(name);
-                    if deny_name(&name) || (!value.is_empty() && looks_secret(value)) {
+                    let (raw_name, value) = pair.split_once('=').unwrap_or((pair, ""));
+                    let name = decode_lossy(raw_name);
+                    // A bare `?<token>` parses as a name with no value, so the name itself is also
+                    // checked for a secret-looking shape.
+                    if deny_name(&name)
+                        || looks_secret(raw_name)
+                        || (!value.is_empty() && looks_secret(value))
+                    {
                         redacted = true;
                     } else {
                         kept.push(pair);
@@ -348,5 +353,31 @@ mod tests {
         assert!(!looks_secret("123e4567-e89b-12d3-a456-426614174000"));
         assert!(!looks_secret("quarterly-financial-report-final"));
         assert!(!looks_secret("short"));
+    }
+
+    #[test]
+    fn record_mode_drops_secrets_passed_as_bare_query_parts() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln";
+        let hex = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b";
+        for (input, expected) in [
+            (format!("https://e.com/cb?{jwt}"), "https://e.com/cb"),
+            (
+                format!("https://e.com/cb?page=2&{hex}"),
+                "https://e.com/cb?page=2",
+            ),
+            (
+                format!("https://e.com/cb?{jwt}=1&x=y"),
+                "https://e.com/cb?x=y",
+            ),
+        ] {
+            let r = redact_url(&input, RedactMode::Record);
+            assert_eq!(r.url, expected);
+            assert!(r.redacted);
+        }
+        // Ordinary flags and parameter names survive.
+        let plain = "https://e.com/list?debug&page=2&utm_source=news";
+        let r = redact_url(plain, RedactMode::Record);
+        assert_eq!(r.url, plain);
+        assert!(!r.redacted);
     }
 }
