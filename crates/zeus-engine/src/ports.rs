@@ -7,9 +7,11 @@
 //! agent input, or reads cookies on behalf of an agent.
 
 use async_trait::async_trait;
+use bytes::Bytes;
+use tokio_util::sync::CancellationToken;
 use zeus_types::{
-    Approval, ApprovalId, ApprovalKind, ApprovalSummary, ErrorEnvelope, GrantScope, JobId, Origin,
-    RunId,
+    Approval, ApprovalId, ApprovalKind, ApprovalSummary, ErrorEnvelope, GrantScope, Hex256, JobId,
+    Origin, RunId, Validators, VerificationBasis,
 };
 
 /// What the engine asks the daemon to put in front of a human.
@@ -87,6 +89,63 @@ pub trait JobTransportFactory: Send + Sync {
     }
 }
 
+/// One received byte chunk delivered by a push-based or unidirectional ingest transport
+/// (for example an `AIRKISS-RX` optical diode receiver or offline bundle stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestChunk {
+    /// Byte offset inside the destination file (chunks may arrive in-order or out-of-order).
+    pub offset: u64,
+    /// Verified payload bytes to persist at `offset`.
+    pub data: Bytes,
+}
+
+/// Metadata advertised by a [`PushReceiver`] before streaming chunks into the engine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestMetadata {
+    /// Total expected byte length when known ahead of time.
+    pub total_bytes: Option<u64>,
+    /// Optional suggested filename.
+    pub filename: Option<String>,
+    /// Optional declared media type.
+    pub content_type: Option<String>,
+    /// Optional expected SHA-256 digest supplied by the sender/manifest.
+    pub expected_sha256: Option<Hex256>,
+    /// Optional expected BLAKE3 digest supplied by the sender/manifest.
+    pub expected_blake3: Option<Hex256>,
+    /// Optional verification trust basis established by the transport (for example signed bundle).
+    pub verification_basis: Option<VerificationBasis>,
+    /// Optional validators associated with the ingested representation.
+    pub validators: Validators,
+}
+
+/// Push-based byte stream feeding [`Engine::ingest_push`](crate::Engine::ingest_push).
+///
+/// Unlike [`zeus_http::HttpTransport`], a [`PushReceiver`] requires no return path or range
+/// requests, enabling unidirectional optical diodes and offline streams to reuse Zeus's
+/// `DataFile`, `RangeSet`, `Journal`, `Verify`, `AuditLog`, and `ArtifactStore` pipeline verbatim.
+#[async_trait]
+pub trait PushReceiver: Send + Sync {
+    /// Returns stream metadata before payload chunks begin.
+    async fn metadata(&self) -> Result<IngestMetadata, ErrorEnvelope>;
+
+    /// Yields the next chunk, or `Ok(None)` when the stream has finished cleanly.
+    async fn next_chunk(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<IngestChunk>, ErrorEnvelope>;
+}
+
+/// Factory opening a [`PushReceiver`] for a push-ingested job alongside [`zeus_http::HttpTransport`].
+#[async_trait]
+pub trait IngestTransport: Send + Sync {
+    /// Opens a push receiver bound to `job_id` and `spec`.
+    async fn open_receiver(
+        &self,
+        job_id: JobId,
+        spec: &zeus_types::JobSpec,
+    ) -> Result<Box<dyn PushReceiver>, ErrorEnvelope>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +153,10 @@ mod tests {
     #[test]
     fn the_port_is_object_safe() {
         fn takes(_: Option<&dyn ApprovalPort>) {}
+        fn takes_push(_: Option<&dyn PushReceiver>) {}
+        fn takes_ingest(_: Option<&dyn IngestTransport>) {}
         takes(None);
+        takes_push(None);
+        takes_ingest(None);
     }
 }

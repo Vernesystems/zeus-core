@@ -18,7 +18,7 @@ use crate::config::{EngineConfig, TransferTuning};
 mod adaptive;
 use crate::error::{EngineError, EngineResult};
 use crate::events::{EngineEvent, EventSubscription};
-use crate::ports::ApprovalPort;
+use crate::ports::{ApprovalPort, IngestTransport, PushReceiver};
 use futures::StreamExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -66,6 +66,7 @@ pub struct EngineBuilder {
     pub(crate) approvals: Option<Arc<dyn ApprovalPort>>,
     pub(crate) detector: Arc<dyn ContentDetector>,
     pub(crate) job_transports: Option<Arc<dyn crate::ports::JobTransportFactory>>,
+    pub(crate) ingest_transport: Option<Arc<dyn IngestTransport>>,
 }
 
 impl EngineBuilder {
@@ -90,6 +91,7 @@ impl EngineBuilder {
             approvals: None,
             detector: Arc::new(InferDetector),
             job_transports: None,
+            ingest_transport: None,
         }
     }
 
@@ -193,6 +195,13 @@ impl EngineBuilder {
         self
     }
 
+    /// Injects a push-based / unidirectional ingest transport alongside [`HttpTransport`].
+    #[must_use]
+    pub fn ingest_transport(mut self, transport: Arc<dyn IngestTransport>) -> Self {
+        self.ingest_transport = Some(transport);
+        self
+    }
+
     /// Validates the configuration, runs startup recovery (03 section 10) and starts the scheduler.
     pub async fn build(mut self) -> EngineResult<Engine> {
         self.config.validate()?;
@@ -253,6 +262,7 @@ impl EngineBuilder {
                 approvals: self.approvals,
                 audit: self.audit,
                 job_transports: self.job_transports,
+                ingest_transport: self.ingest_transport,
             }),
         };
         for record in engine.inner.journal.list_incomplete()? {
@@ -305,6 +315,7 @@ struct EngineInner {
     consent: Arc<dyn ConsentStore>,
     detector: Arc<dyn ContentDetector>,
     job_transports: Option<Arc<dyn crate::ports::JobTransportFactory>>,
+    ingest_transport: Option<Arc<dyn IngestTransport>>,
     approvals: Option<Arc<dyn ApprovalPort>>,
     audit: Option<Arc<dyn AuditSink>>,
 }
@@ -364,7 +375,7 @@ async fn blocking<T: Send + 'static>(
 impl Engine {
     /// Validates and durably accepts one download, scoped by the authenticated caller.
     pub async fn enqueue(&self, request: EnqueueRequest) -> EngineResult<EnqueueOutcome> {
-        self.enqueue_inner(request, false).await
+        self.enqueue_inner(request, false, true).await
     }
     /// Reserve and commit a job in `paused` state without starting any worker.
     ///
@@ -383,12 +394,250 @@ impl Engine {
                 "held admission does not support browser or session authority",
             ));
         }
-        self.enqueue_inner(request, true).await
+        self.enqueue_inner(request, true, true).await
+    }
+    /// Ingests a file from the configured [`IngestTransport`] through Zeus's durable
+    /// `DataFile`, `RangeSet`, `Journal`, `Verify`, and `AuditLog` pipeline.
+    pub async fn ingest_via_transport(&self, request: EnqueueRequest) -> EngineResult<Job> {
+        let transport = self.inner.ingest_transport.clone().ok_or_else(|| {
+            rejected(
+                codes::API_INVALID_PARAMS,
+                "no push ingest transport is configured on this engine",
+            )
+        })?;
+        let outcome = self.enqueue_inner(request, false, false).await?;
+        let id = outcome.job.id;
+        let receiver = match transport.open_receiver(id, &outcome.job.spec).await {
+            Ok(rx) => rx,
+            Err(env) => {
+                let _ = self.fail(id, env.clone());
+                return Err(EngineError::Rejected(env));
+            }
+        };
+        self.drive_push_job(id, receiver).await
+    }
+    /// Ingests push-received or unidirectional diode-decoded chunks through Zeus's durable
+    /// `DataFile`, `RangeSet`, `Journal`, `Verify`, and `AuditLog` pipeline.
+    pub async fn ingest_push(
+        &self,
+        request: EnqueueRequest,
+        receiver: Box<dyn PushReceiver>,
+    ) -> EngineResult<Job> {
+        let outcome = self.enqueue_inner(request, false, false).await?;
+        self.drive_push_job(outcome.job.id, receiver).await
+    }
+    async fn drive_push_job(
+        &self,
+        id: JobId,
+        mut receiver: Box<dyn PushReceiver>,
+    ) -> EngineResult<Job> {
+        let cancel = CancellationToken::new();
+        let res = self.run_push_receiver(id, receiver.as_mut(), &cancel).await;
+        match res {
+            Ok(()) => self.get(id).await,
+            Err(err) => {
+                let env = err.to_envelope();
+                let _ = self.fail(id, env);
+                Err(err)
+            }
+        }
+    }
+    async fn run_push_receiver(
+        &self,
+        id: JobId,
+        receiver: &mut dyn PushReceiver,
+        cancel: &CancellationToken,
+    ) -> EngineResult<()> {
+        if cancel.is_cancelled() {
+            return Err(HttpError::Canceled.into());
+        }
+        self.ensure_running()?;
+        let mut record = self.record(id)?;
+        self.inner
+            .roots
+            .root_for(Path::new(&record.internal.dest_path))?
+            .check_existing(Path::new(&record.internal.dest_path))?;
+        record = self.transition(
+            id,
+            "S03",
+            TransitionActor::Engine,
+            StateCause::Scheduler,
+            vec![],
+            vec![],
+            |r| {
+                r.job.retry.attempt += 1;
+                Ok(())
+            },
+        )?;
+        let meta = receiver.metadata().await.map_err(EngineError::Rejected)?;
+        if let Some(expected) = record.job.spec.expected_size
+            && let Some(declared) = meta.total_bytes
+            && expected != declared
+        {
+            return Err(rejected(
+                codes::INTEGRITY_SIZE_MISMATCH,
+                "received file size does not match expected size",
+            ));
+        }
+        if let Some(spec_sha) = record.job.spec.expected_sha256
+            && let Some(meta_sha) = meta.expected_sha256
+            && spec_sha != meta_sha
+        {
+            return Err(rejected(
+                codes::INTEGRITY_HASH_MISMATCH,
+                "received file checksum does not match expected checksum",
+            ));
+        }
+        let expected_total = record.job.spec.expected_size.or(meta.total_bytes);
+        let record_for_file = self.record(id)?;
+        let fs = self.inner.fs.clone();
+        let file: Arc<dyn DataFile> = blocking(move || {
+            let path = Path::new(&record_for_file.internal.zpart_path);
+            let opened = fs.create_new(path)?;
+            Ok(Arc::from(opened))
+        })
+        .await?;
+        let file_id = file.file_id()?;
+        let filename_val = meta.filename.clone().unwrap_or_else(|| {
+            Path::new(&record.internal.dest_path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+        let probe = ProbeResult {
+            probed_at: self.inner.clock.now(),
+            method: ProbeMethod::GetStream,
+            transport: Transport::Direct,
+            http_version: None,
+            status: 200,
+            final_url_redacted: Some(record.job.spec.url.redact(RedactMode::Log)),
+            redirects: 0,
+            range_support: if expected_total.is_some() {
+                RangeSupport::Verified
+            } else {
+                RangeSupport::Unknown
+            },
+            total_bytes: expected_total,
+            content_type: meta.content_type.clone(),
+            content_encoding: None,
+            filename: ResolvedFilename {
+                value: filename_val,
+                source: zeus_types::job::FilenameSource::UserSpec,
+            },
+            validators: meta.validators.clone(),
+            requires_session: false,
+            interstitial_suspected: false,
+        };
+        record = self.transition(
+            id,
+            "S10",
+            TransitionActor::Engine,
+            StateCause::ProbeOk,
+            vec![
+                JobProbedData {
+                    probe: probe.clone(),
+                }
+                .into(),
+            ],
+            vec![],
+            |r| {
+                r.job.transport = Transport::Direct;
+                r.job.probe = Some(probe.clone());
+                r.job.progress.bytes_total = expected_total;
+                r.internal.zpart_file_id = Some(file_id.clone());
+                r.internal.total_bytes = expected_total;
+                r.internal.bound_validators = meta.validators.clone();
+                r.internal.range_support = probe.range_support;
+                if r.job.spec.expected_sha256.is_none() {
+                    r.job.spec.expected_sha256 = meta.expected_sha256;
+                }
+                Ok(())
+            },
+        )?;
+
+        let mut max_end = 0u64;
+        while let Some(chunk) = receiver
+            .next_chunk(cancel)
+            .await
+            .map_err(EngineError::Rejected)?
+        {
+            if cancel.is_cancelled() {
+                return Err(HttpError::Canceled.into());
+            }
+            if chunk.data.is_empty() {
+                continue;
+            }
+            let len = chunk.data.len() as u64;
+            let end = chunk.offset.checked_add(len).ok_or_else(|| {
+                rejected(
+                    codes::INTEGRITY_RANGE_OVERRUN,
+                    "received chunk offset overflow",
+                )
+            })?;
+            if expected_total.is_some_and(|total| end > total) {
+                return Err(rejected(
+                    codes::INTEGRITY_RANGE_OVERRUN,
+                    "received data exceeds expected file size",
+                ));
+            }
+            let crc = crc32c::crc32c(&chunk.data);
+            let writer = file.clone();
+            let offset = chunk.offset;
+            let bytes = chunk.data;
+            blocking(move || {
+                writer.write_all_at(offset, &bytes)?;
+                Ok(())
+            })
+            .await?;
+            self.commit(
+                file.clone(),
+                id,
+                record.internal.epoch,
+                ByteRange::new(offset, end).map_err(|_| internal())?,
+                crc,
+            )
+            .await?;
+            max_end = max_end.max(end);
+        }
+
+        let final_total = expected_total.unwrap_or(max_end);
+        let committed = self.inner.journal.committed(id)?;
+        if final_total > 0 && !committed.is_complete(final_total) {
+            return Err(rejected(
+                codes::NET_PREMATURE_EOF,
+                "transfer ended with missing byte ranges",
+            ));
+        }
+        if self.record(id)?.job.state == JobState::Downloading {
+            self.inner.journal.transact(|t| {
+                let mut r = t
+                    .job(id)?
+                    .ok_or(zeus_journal::JournalError::Invariant("missing job"))?;
+                r.internal.total_bytes = Some(final_total);
+                r.internal.eof_size = Some(final_total);
+                r.internal.data_complete = true;
+                r.job.progress.bytes_total = Some(final_total);
+                t.put_job(&r)
+            })?;
+            self.transition(
+                id,
+                "S20",
+                TransitionActor::Engine,
+                StateCause::AllCommitted,
+                vec![],
+                vec![],
+                |_| Ok(()),
+            )?;
+        }
+        self.finalize_with_expected(id, Some(file), meta.expected_blake3)
+            .await
     }
     async fn enqueue_inner(
         &self,
         mut request: EnqueueRequest,
         held: bool,
+        auto_start: bool,
     ) -> EngineResult<EnqueueOutcome> {
         let _gate = self.inner.gate.lock().await;
         if self.inner.stopping.load(Ordering::Acquire) {
@@ -689,7 +938,7 @@ impl Engine {
             Ok(events)
         })?;
         self.publish(event);
-        if job.state == JobState::Queued {
+        if job.state == JobState::Queued && auto_start {
             self.start(id);
         }
         Ok(EnqueueOutcome {
@@ -2826,6 +3075,14 @@ impl Engine {
         rx.await.map_err(|_| internal())?
     }
     async fn finalize(&self, id: JobId, opened: Option<Arc<dyn DataFile>>) -> EngineResult<()> {
+        self.finalize_with_expected(id, opened, None).await
+    }
+    async fn finalize_with_expected(
+        &self,
+        id: JobId,
+        opened: Option<Arc<dyn DataFile>>,
+        expected_blake3: Option<Hex256>,
+    ) -> EngineResult<()> {
         let engine = self.clone();
         blocking(move || {
             let record = engine.record(id)?;
@@ -2860,6 +3117,12 @@ impl Engine {
                 return Err(rejected(
                     codes::INTEGRITY_HASH_MISMATCH,
                     "completed file checksum does not match",
+                ));
+            }
+            if expected_blake3.is_some_and(|hash| hash != digests.blake3) {
+                return Err(rejected(
+                    codes::INTEGRITY_HASH_MISMATCH,
+                    "completed file digest does not match expected digest",
                 ));
             }
             let name = Path::new(&record.internal.dest_path)

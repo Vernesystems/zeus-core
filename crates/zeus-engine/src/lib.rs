@@ -32,4 +32,7 @@ pub use config::{EngineConfig, SchedulerLimits, Timeouts, TransferTuning};
 pub use engine::{Engine, EngineBuilder};
 pub use error::{EngineError, EngineResult};
 pub use events::{EngineEvent, EventSubscription};
-pub use ports::{ApprovalPort, ApprovalRequest, JobTransportFactory};
+pub use ports::{
+    ApprovalPort, ApprovalRequest, IngestChunk, IngestMetadata, IngestTransport,
+    JobTransportFactory, PushReceiver,
+};
