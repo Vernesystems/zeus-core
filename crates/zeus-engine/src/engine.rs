@@ -45,7 +45,9 @@ use zeus_session::{ConsentStore, InMemoryConsentStore, ProxyFetch, SessionProvid
 use zeus_types::event::*;
 use zeus_types::*;
 use zeus_verify::AuditSink;
+use zeus_verify::cdr::{CdrAction, CdrInput, SanitizerPipeline};
 use zeus_verify::content::{ContentDetector, InferDetector};
+use zeus_verify::quarantine::QuarantinePolicy;
 
 /// Collects the engine's dependencies. Only the journal is mandatory; everything else has a default
 /// or is optional (no session provider means jobs that need a session wait in `awaiting_session`).
@@ -65,6 +67,8 @@ pub struct EngineBuilder {
     pub(crate) audit: Option<Arc<dyn AuditSink>>,
     pub(crate) approvals: Option<Arc<dyn ApprovalPort>>,
     pub(crate) detector: Arc<dyn ContentDetector>,
+    pub(crate) quarantine_policy: QuarantinePolicy,
+    pub(crate) sanitizer_pipeline: Option<Arc<SanitizerPipeline>>,
     pub(crate) job_transports: Option<Arc<dyn crate::ports::JobTransportFactory>>,
     pub(crate) ingest_transport: Option<Arc<dyn IngestTransport>>,
 }
@@ -90,6 +94,8 @@ impl EngineBuilder {
             audit: None,
             approvals: None,
             detector: Arc::new(InferDetector),
+            quarantine_policy: QuarantinePolicy::default(),
+            sanitizer_pipeline: None,
             job_transports: None,
             ingest_transport: None,
         }
@@ -188,6 +194,21 @@ impl EngineBuilder {
         self
     }
 
+    /// Configures quarantine rules applied during finalization (default: [`QuarantinePolicy::default`]).
+    #[must_use]
+    pub fn quarantine_policy(mut self, policy: QuarantinePolicy) -> Self {
+        self.quarantine_policy = policy;
+        self
+    }
+
+    /// Attaches a mandatory CDR, prompt-injection, and model-weight safety pipeline evaluated in
+    /// [`Engine::finalize`] before any file is published to its destination directory.
+    #[must_use]
+    pub fn sanitizer_pipeline(mut self, pipeline: Arc<SanitizerPipeline>) -> Self {
+        self.sanitizer_pipeline = Some(pipeline);
+        self
+    }
+
     /// Inject per-job transports enforcing approved workflow network scope on every request.
     #[must_use]
     pub fn job_transports(mut self, factory: Arc<dyn crate::ports::JobTransportFactory>) -> Self {
@@ -259,6 +280,8 @@ impl EngineBuilder {
                 proxy: self.proxy,
                 consent: self.consent,
                 detector: self.detector,
+                quarantine_policy: self.quarantine_policy,
+                sanitizer_pipeline: self.sanitizer_pipeline,
                 approvals: self.approvals,
                 audit: self.audit,
                 job_transports: self.job_transports,
@@ -314,6 +337,8 @@ struct EngineInner {
     proxy: Option<Arc<dyn ProxyFetch>>,
     consent: Arc<dyn ConsentStore>,
     detector: Arc<dyn ContentDetector>,
+    quarantine_policy: QuarantinePolicy,
+    sanitizer_pipeline: Option<Arc<SanitizerPipeline>>,
     job_transports: Option<Arc<dyn crate::ports::JobTransportFactory>>,
     ingest_transport: Option<Arc<dyn IngestTransport>>,
     approvals: Option<Arc<dyn ApprovalPort>>,
@@ -3095,7 +3120,7 @@ impl Engine {
             if record.internal.zpart_file_id.as_ref() != Some(&identity) {
                 return Err(zeus_fs::FsError::OutsideRoots.into());
             }
-            let (digests, head) = verify_opened_data(file.as_ref())?;
+            let (mut digests, head) = verify_opened_data(file.as_ref())?;
             if record
                 .job
                 .spec
@@ -3143,7 +3168,7 @@ impl Engine {
                 },
             )?;
             let origin = record.job.spec.origin();
-            let reasons = zeus_verify::quarantine::evaluate(
+            let mut reasons = zeus_verify::quarantine::evaluate(
                 &zeus_verify::quarantine::QuarantineInput {
                     file_name: &name,
                     verdict,
@@ -3152,8 +3177,82 @@ impl Engine {
                     session_derived: record.job.spec.session_origin.is_some(),
                     av_flagged: false,
                 },
-                &Default::default(),
+                &engine.inner.quarantine_policy,
             )?;
+            if let Some(pipeline) = &engine.inner.sanitizer_pipeline {
+                let cap = pipeline.max_inspect_bytes();
+                let to_read = usize::try_from(digests.size_bytes).unwrap_or(cap).min(cap);
+                let mut inspect_buf = vec![0u8; to_read];
+                let mut read_off = 0usize;
+                while read_off < to_read {
+                    let n = file.read_at(read_off as u64, &mut inspect_buf[read_off..])?;
+                    if n == 0 {
+                        inspect_buf.truncate(read_off);
+                        break;
+                    }
+                    read_off += n;
+                }
+                let cdr_input = CdrInput {
+                    file_name: &name,
+                    declared_mime: declared,
+                    detected_mime: detected.as_ref().map(|d| d.mime.as_str()),
+                    bytes: &inspect_buf,
+                    total_size_bytes: digests.size_bytes,
+                    origin: Some(&origin),
+                    attestation: None,
+                    sha256: Some(digests.sha256),
+                    blake3: Some(digests.blake3),
+                };
+                let report = pipeline.run(&cdr_input)?;
+                if let Some(audit) = &engine.inner.audit
+                    && (!report.findings.is_empty() || report.action != CdrAction::Allow)
+                {
+                    let mut entry = zeus_verify::AuditEntry::new(
+                        engine.inner.clock.now(),
+                        Actor::engine(),
+                        "file.cdr_checked",
+                        if report.action == CdrAction::Reject {
+                            zeus_verify::AuditOutcome::Denied
+                        } else {
+                            zeus_verify::AuditOutcome::Ok
+                        },
+                    );
+                    entry.subject.job_id = Some(id);
+                    entry.data.insert(
+                        "action".into(),
+                        serde_json::to_value(report.action).unwrap_or(serde_json::Value::Null),
+                    );
+                    entry.data.insert(
+                        "risk_score".into(),
+                        serde_json::Value::from(report.total_risk_score),
+                    );
+                    entry.data.insert(
+                        "findings".into(),
+                        serde_json::Value::from(report.findings.len() as u64),
+                    );
+                    let _ = audit.append(entry);
+                }
+                if report.action == CdrAction::Reject {
+                    let msg = report
+                        .rejected_reason
+                        .unwrap_or_else(|| "file blocked by content safety policy".into());
+                    return Err(EngineError::Rejected(ErrorEnvelope::from_code(
+                        codes::POLICY_QUARANTINE_BLOCKED,
+                        msg,
+                    )));
+                }
+                for reason in report.quarantine_reasons {
+                    if !reasons.contains(&reason) {
+                        reasons.push(reason);
+                    }
+                }
+                if let Some(sanitized) = report.sanitized_bytes {
+                    file.set_len(0)?;
+                    file.write_all_at(0, &sanitized)?;
+                    file.sync_all()?;
+                    digests = verify_opened_data(file.as_ref())?.0;
+                }
+            }
             let mime = detected.map(|d| d.mime);
             let now = engine.inner.clock.now();
             let verified = JobVerifiedData {

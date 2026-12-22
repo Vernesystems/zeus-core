@@ -16,6 +16,7 @@
 pub mod archive;
 pub mod audit;
 pub mod canonical;
+pub mod cdr;
 pub mod content;
 pub mod dsse;
 pub mod error;
