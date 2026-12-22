@@ -21,7 +21,7 @@ use crate::events::{EngineEvent, EventSubscription};
 use crate::ports::ApprovalPort;
 use futures::StreamExt;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -29,7 +29,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use zeus_control::{RandomSource, SharedClock, SystemClock, SystemRandom};
 use zeus_fs::{DataFile, Filesystem, RealFs, WriteRoots};
@@ -38,7 +38,7 @@ use zeus_http::{
     SegmentFetcher, SegmentRequest,
 };
 use zeus_journal::{
-    CommitUnit, InvalidationReason, JobInternal, JobRecord, Journal, ResumeRecheck,
+    CommitBatcher, CommitUnit, InvalidationReason, JobInternal, JobRecord, Journal, ResumeRecheck,
     TransitionRequest,
 };
 use zeus_session::{ConsentStore, InMemoryConsentStore, ProxyFetch, SessionProvider};
@@ -225,11 +225,13 @@ impl EngineBuilder {
             },
         )?;
         let (events, _) = broadcast::channel(1024);
+        let committer = GroupCommitter::new(self.config.commit)?;
         let engine = Engine {
             inner: Arc::new(EngineInner {
                 slots: Arc::new(Semaphore::new(self.config.limits.concurrent_jobs as usize)),
                 connections: Mutex::new(BTreeMap::new()),
                 concurrency_targets: Mutex::new(BTreeMap::new()),
+                committer: Mutex::new(committer),
                 transfer_tuning: self.transfer_tuning,
                 config: self.config,
                 clock: self.clock,
@@ -291,6 +293,7 @@ struct EngineInner {
     // Bounded independent origin budgets; idle entries can be evicted without affecting active work.
     connections: Mutex<BTreeMap<String, Arc<adaptive::HostBudget>>>,
     concurrency_targets: Mutex<BTreeMap<String, u32>>,
+    committer: Mutex<GroupCommitter>,
     transfer_tuning: TransferTuning,
     running: Mutex<BTreeMap<JobId, Running>>,
     stopping: AtomicBool,
@@ -308,6 +311,31 @@ struct EngineInner {
 struct Running {
     cancel: CancellationToken,
     done: watch::Receiver<bool>,
+}
+struct PendingCommit {
+    file: Arc<dyn DataFile>,
+    unit: CommitUnit,
+    waiter: oneshot::Sender<EngineResult<()>>,
+}
+struct GroupCommitter {
+    batcher: CommitBatcher,
+    origin: tokio::time::Instant,
+    pending: Vec<PendingCommit>,
+    flushing: bool,
+    flush_requested: bool,
+    timer_armed: bool,
+}
+impl GroupCommitter {
+    fn new(policy: zeus_journal::CommitPolicy) -> EngineResult<Self> {
+        Ok(Self {
+            batcher: CommitBatcher::new(policy)?,
+            origin: tokio::time::Instant::now(),
+            pending: Vec::new(),
+            flushing: false,
+            flush_requested: false,
+            timer_armed: false,
+        })
+    }
 }
 struct ShutdownNotice {
     reason: StopReason,
@@ -1682,6 +1710,7 @@ impl Engine {
                 }
             }
         }
+        self.flush_commit_batch();
         announced
     }
     fn effective_grant(
@@ -2357,7 +2386,10 @@ impl Engine {
                             "session lease expired during transfer",
                         ));
                     }
-                    let next = tokio::select! { biased; _ = cancel.cancelled() => return Err(HttpError::Canceled.into()), chunk = body.next() => chunk };
+                    let next = tokio::select! { biased; _ = cancel.cancelled() => {
+                        self.flush_commit_batch();
+                        return Err(HttpError::Canceled.into());
+                    }, chunk = body.next() => chunk };
                     let Some(chunk) = next else {
                         break;
                     };
@@ -2385,6 +2417,7 @@ impl Engine {
                             buffer.extend_from_slice(&part[..count]);
                             part = &part[count..];
                             if buffer.len() as u64 == self.inner.config.commit.commit_unit_bytes {
+                                let unit_len = buffer.len() as u64;
                                 self.write_unit(
                                     file.clone(),
                                     id,
@@ -2393,7 +2426,7 @@ impl Engine {
                                     std::mem::take(&mut buffer),
                                 )
                                 .await?;
-                                offset += self.inner.config.commit.commit_unit_bytes;
+                                offset += unit_len;
                             }
                         }
                     }
@@ -2462,7 +2495,326 @@ impl Engine {
         self.commit(file, id, epoch, ByteRange { start: offset, end }, crc)
             .await
     }
-    async fn commit(
+    pub(crate) fn enqueue_commit(
+        &self,
+        file: Arc<dyn DataFile>,
+        id: JobId,
+        epoch: u32,
+        range: ByteRange,
+        crc: u32,
+        flush_now: bool,
+    ) -> oneshot::Receiver<EngineResult<()>> {
+        let (tx, rx) = oneshot::channel();
+        let unit = CommitUnit {
+            job_id: id,
+            range,
+            epoch,
+            crc32c: self.inner.config.commit.unit_crc.then_some(crc),
+        };
+        let mut launch: Option<(Vec<CommitUnit>, Vec<PendingCommit>)> = None;
+        let mut arm_timer = false;
+        {
+            let mut state = self
+                .inner
+                .committer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = state.origin.elapsed();
+            state.batcher.push(unit, now);
+            state.pending.push(PendingCommit {
+                file,
+                unit,
+                waiter: tx,
+            });
+            if flush_now {
+                state.flush_requested = true;
+            }
+            // Leader-follower group commit backed by `CommitBatcher`:
+            // When idle, launch immediately so single-stream latency stays minimal and partial
+            // durable progress is promptly visible; while a round is executing (`flushing = true`),
+            // concurrent arrivals accumulate in `CommitBatcher` and commit together in the next
+            // single `sync_data` + `Durability::Immediate` round.
+            if !state.flushing {
+                state.flushing = true;
+                state.flush_requested = false;
+                let units = state.batcher.take_round();
+                let entries = std::mem::take(&mut state.pending);
+                launch = Some((units, entries));
+            } else if !state.timer_armed {
+                state.timer_armed = true;
+                arm_timer = true;
+            }
+        }
+        if let Some((units, entries)) = launch {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.drive_commit_rounds(units, entries).await;
+            });
+        } else if arm_timer {
+            let engine = self.clone();
+            let delay = self.inner.config.commit.group_commit;
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                engine.timer_flush_commit_batch();
+            });
+        }
+        rx
+    }
+    pub(crate) fn flush_commit_batch(&self) {
+        let launch = {
+            let mut state = self
+                .inner
+                .committer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.pending.is_empty() {
+                None
+            } else if state.flushing {
+                state.flush_requested = true;
+                None
+            } else {
+                state.flushing = true;
+                state.flush_requested = false;
+                let units = state.batcher.take_round();
+                let entries = std::mem::take(&mut state.pending);
+                Some((units, entries))
+            }
+        };
+        if let Some((units, entries)) = launch {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.drive_commit_rounds(units, entries).await;
+            });
+        }
+    }
+    fn timer_flush_commit_batch(&self) {
+        let launch = {
+            let mut state = self
+                .inner
+                .committer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.timer_armed = false;
+            let now = state.origin.elapsed();
+            if state.pending.is_empty() || state.flushing {
+                None
+            } else if state.flush_requested || state.batcher.should_flush(now) {
+                state.flushing = true;
+                state.flush_requested = false;
+                let units = state.batcher.take_round();
+                let entries = std::mem::take(&mut state.pending);
+                Some((units, entries))
+            } else {
+                state.timer_armed = true;
+                let engine = self.clone();
+                let delay = self.inner.config.commit.group_commit;
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    engine.timer_flush_commit_batch();
+                });
+                None
+            }
+        };
+        if let Some((units, entries)) = launch {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.drive_commit_rounds(units, entries).await;
+            });
+        }
+    }
+    async fn drive_commit_rounds(
+        &self,
+        mut units: Vec<CommitUnit>,
+        mut entries: Vec<PendingCommit>,
+    ) {
+        loop {
+            self.execute_commit_round(units, entries).await;
+            let next = {
+                let mut state = self
+                    .inner
+                    .committer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = state.origin.elapsed();
+                if !state.pending.is_empty()
+                    && (state.flush_requested
+                        || state.batcher.should_flush(now)
+                        || state.pending.len() >= 2)
+                {
+                    state.flush_requested = false;
+                    let next_units = state.batcher.take_round();
+                    let next_entries = std::mem::take(&mut state.pending);
+                    Some((next_units, next_entries))
+                } else if !state.pending.is_empty() {
+                    // Drain any single unit queued while this round ran so waiters are never
+                    // stranded waiting for an idle timer.
+                    state.flush_requested = false;
+                    let next_units = state.batcher.take_round();
+                    let next_entries = std::mem::take(&mut state.pending);
+                    Some((next_units, next_entries))
+                } else {
+                    state.flushing = false;
+                    None
+                }
+            };
+            match next {
+                Some((u, e)) => {
+                    units = u;
+                    entries = e;
+                }
+                None => break,
+            }
+        }
+    }
+    async fn execute_commit_round(&self, units: Vec<CommitUnit>, entries: Vec<PendingCommit>) {
+        let engine = self.clone();
+        let files: Vec<Arc<dyn DataFile>> = {
+            let mut seen = BTreeSet::new();
+            let mut unique = Vec::new();
+            for entry in &entries {
+                let ptr = Arc::as_ptr(&entry.file).cast::<()>() as usize;
+                if seen.insert(ptr) {
+                    unique.push(entry.file.clone());
+                }
+            }
+            unique
+        };
+        let round_result = blocking(move || {
+            engine.ensure_running()?;
+            // Step C2: sync every touched data file once before committing the batch.
+            for file in &files {
+                file.sync_data()?;
+            }
+            let before = engine.inner.journal.meta()?.last_event_seq;
+            let now = engine.inner.clock.now();
+            let mut policy_errors: BTreeMap<(JobId, u64, u64), ErrorEnvelope> = BTreeMap::new();
+            let outcome = engine.inner.journal.commit_round_unit_guarded(
+                &units,
+                now,
+                &mut |txn, record, unit| {
+                    if let Some(factory) = &engine.inner.job_transports
+                        && let Err(error) = factory.validate_job_commit(
+                            unit.job_id,
+                            &record.job.spec,
+                            txn,
+                            unit.range,
+                        )
+                    {
+                        policy_errors
+                            .insert((unit.job_id, unit.range.start, unit.range.end), error);
+                        return Ok(false);
+                    }
+                    if let Some(origin) = &record.job.spec.session_origin {
+                        let grants = txn.grants()?;
+                        let allowed = matches!(
+                            resolve_grant(
+                                grants.iter(),
+                                origin,
+                                Some(unit.job_id),
+                                record.job.spec.source.run_id,
+                                now
+                            ),
+                            GrantResolution::Allowed(_)
+                        ) || matches!(
+                            engine.inner.consent.resolve(
+                                origin,
+                                Some(unit.job_id),
+                                record.job.spec.source.run_id,
+                                now
+                            ),
+                            Ok(zeus_session::consent::Resolution::Allowed(_))
+                        );
+                        if !allowed {
+                            policy_errors.insert(
+                                (unit.job_id, unit.range.start, unit.range.end),
+                                ErrorEnvelope::from_code(
+                                    codes::POLICY_APPROVAL_DENIED,
+                                    "session grant is no longer effective",
+                                ),
+                            );
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            let events = engine
+                .inner
+                .journal
+                .read(|t| t.events_since(EventSeq::new(before).ok(), 1024))?;
+            engine.publish(events);
+            let mut touched_jobs = BTreeSet::new();
+            for unit in &outcome.acknowledged {
+                touched_jobs.insert(unit.job_id);
+            }
+            if !touched_jobs.is_empty() {
+                let last_seq = engine.inner.journal.meta()?.last_event_seq;
+                let progress_events = engine.inner.journal.read(|t| {
+                    let mut evs = Vec::with_capacity(touched_jobs.len());
+                    for job_id in &touched_jobs {
+                        if let Some(rec) = t.job(*job_id)? {
+                            evs.push(
+                                Event::ephemeral(
+                                    last_seq,
+                                    now,
+                                    JobProgressData {
+                                        progress: rec.job.progress,
+                                    },
+                                )
+                                .with_job(*job_id),
+                            );
+                        }
+                    }
+                    Ok(evs)
+                })?;
+                engine.publish(progress_events);
+            }
+            Ok((outcome, policy_errors))
+        })
+        .await;
+        match round_result {
+            Ok((outcome, mut policy_errors)) => {
+                let acked: BTreeSet<(JobId, u64, u64)> = outcome
+                    .acknowledged
+                    .iter()
+                    .map(|u| (u.job_id, u.range.start, u.range.end))
+                    .collect();
+                for entry in entries {
+                    let key = (
+                        entry.unit.job_id,
+                        entry.unit.range.start,
+                        entry.unit.range.end,
+                    );
+                    let res = if let Some(err) = policy_errors.remove(&key) {
+                        Err(EngineError::Rejected(err))
+                    } else if acked.contains(&key) {
+                        Ok(())
+                    } else {
+                        Err(HttpError::Canceled.into())
+                    };
+                    let _ = entry.waiter.send(res);
+                }
+            }
+            Err(error) => {
+                let is_shutdown = matches!(error, EngineError::ShuttingDown);
+                let envelope = error.to_envelope();
+                let mut first = Some(error);
+                for entry in entries {
+                    let err = if let Some(e) = first.take() {
+                        e
+                    } else if is_shutdown {
+                        EngineError::ShuttingDown
+                    } else {
+                        EngineError::Rejected(envelope.clone())
+                    };
+                    let _ = entry.waiter.send(Err(err));
+                }
+            }
+        }
+    }
+    /// Commits one written range through the [`CommitBatcher`]-backed group committer and awaits
+    /// durability (`sync_data` + single `Durability::Immediate` transaction).
+    pub(crate) async fn commit(
         &self,
         file: Arc<dyn DataFile>,
         id: JobId,
@@ -2470,112 +2822,8 @@ impl Engine {
         range: ByteRange,
         crc: u32,
     ) -> EngineResult<()> {
-        let engine = self.clone();
-        blocking(move || {
-            engine.ensure_running()?;
-            let current = engine.record(id)?;
-            if let Some(origin) = &current.job.spec.session_origin
-                && !matches!(
-                    engine.effective_grant(origin, Some(id), current.job.spec.source.run_id)?,
-                    zeus_session::consent::Resolution::Allowed(_)
-                )
-            {
-                return Err(rejected(
-                    codes::POLICY_APPROVAL_DENIED,
-                    "session grant is no longer effective",
-                ));
-            }
-            file.sync_data()?;
-            let progress_before = engine.record(id)?.job.progress;
-            let before = engine.inner.journal.meta()?.last_event_seq;
-            let now = engine.inner.clock.now();
-            let mut policy_error = None;
-            let outcome = engine.inner.journal.commit_round_guarded(
-                &[CommitUnit {
-                    job_id: id,
-                    range,
-                    epoch,
-                    crc32c: Some(crc),
-                }],
-                now,
-                &mut |txn, record| {
-                    if let Some(factory) = &engine.inner.job_transports
-                        && let Err(error) =
-                            factory.validate_job_commit(id, &record.job.spec, txn, range)
-                    {
-                        policy_error = Some(error);
-                        return Ok(false);
-                    }
-                    if let Some(origin) = &record.job.spec.session_origin {
-                        let grants = txn.grants()?;
-                        return Ok(matches!(
-                            resolve_grant(
-                                grants.iter(),
-                                origin,
-                                Some(id),
-                                record.job.spec.source.run_id,
-                                now
-                            ),
-                            GrantResolution::Allowed(_)
-                        ));
-                    }
-                    Ok(true)
-                },
-            )?;
-            if let Some(error) = policy_error {
-                return Err(EngineError::Rejected(error));
-            }
-            if !outcome.discarded.is_empty() {
-                return Err(HttpError::Canceled.into());
-            }
-            let events = engine
-                .inner
-                .journal
-                .read(|t| t.events_since(EventSeq::new(before).ok(), 1024))?;
-            engine.publish(events);
-            let now = engine.inner.clock.now();
-            let progress = engine.inner.journal.transact(|t| {
-                let mut r = t
-                    .job(id)?
-                    .ok_or(zeus_journal::JournalError::Invariant("missing job"))?;
-                let elapsed = now
-                    .duration_since(progress_before.updated_at)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .max(1) as u64;
-                let sample = r
-                    .job
-                    .progress
-                    .bytes_done
-                    .saturating_sub(progress_before.bytes_done)
-                    .saturating_mul(1000)
-                    / elapsed;
-                r.job.progress.rate_ewma = if r.job.state == JobState::Downloading {
-                    (progress_before.rate_ewma.saturating_mul(4) + sample) / 5
-                } else {
-                    0
-                };
-                r.job.progress.eta_s = Progress::compute_eta_s(
-                    r.job.progress.bytes_done,
-                    r.job.progress.bytes_total,
-                    r.job.progress.rate_ewma,
-                );
-                r.job.progress.updated_at = now;
-                let p = r.job.progress.clone();
-                t.put_job(&r)?;
-                Ok(p)
-            })?;
-            engine.publish(vec![
-                Event::ephemeral(
-                    engine.inner.journal.meta()?.last_event_seq,
-                    now,
-                    JobProgressData { progress },
-                )
-                .with_job(id),
-            ]);
-            Ok(())
-        })
-        .await
+        let rx = self.enqueue_commit(file, id, epoch, range, crc, true);
+        rx.await.map_err(|_| internal())?
     }
     async fn finalize(&self, id: JobId, opened: Option<Arc<dyn DataFile>>) -> EngineResult<()> {
         let engine = self.clone();

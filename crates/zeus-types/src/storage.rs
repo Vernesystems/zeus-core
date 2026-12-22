@@ -117,6 +117,25 @@ pub struct AuditHead {
     pub hash: Hex256,
 }
 
+/// Trust rung of an artifact or verified content identity.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+pub enum VerificationBasis {
+    /// Computed by the producer only.
+    #[serde(rename = "self")]
+    SelfComputed,
+    /// Also matched a digest supplied by the origin.
+    #[serde(rename = "origin")]
+    Origin,
+    /// Also matched an explicit digest supplied by the requester.
+    #[serde(rename = "expected")]
+    Expected,
+    /// Verified against a signed DSSE / Sigstore attestation bundle and pinned key.
+    #[serde(rename = "sigstore_attested")]
+    SigstoreAttested,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

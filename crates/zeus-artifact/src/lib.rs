@@ -4,6 +4,12 @@ pub mod model;
 pub use model::*;
 mod bundle;
 pub use bundle::*;
+pub mod bundle_v2;
+pub use bundle_v2::{
+    BundleV2FecParams, BundleV2Input, BundleV2Manifest, BundleV2Object, BundleV2Options,
+    BundleV2Reader, BundleV2Verified, DEFAULT_CHUNK_SIZE, StreamingMerkleHasher, ZEUSAB2_MAGIC,
+    ZEUSAB2_MEDIA_TYPE, encode_bundle_v2_streaming, merkle_leaf_hash, merkle_node_hash,
+};
 mod store;
 pub use store::*;
 /// Errors are intentionally free of source paths and record contents.

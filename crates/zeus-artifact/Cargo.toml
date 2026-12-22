@@ -18,6 +18,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 redb.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
 
 [dev-dependencies]
 zeus-types = { workspace = true, features = ["spec-testing"] }

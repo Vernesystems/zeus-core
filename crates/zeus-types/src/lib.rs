@@ -36,6 +36,7 @@ pub mod state;
 pub mod storage;
 pub mod timestamp;
 pub mod units;
+pub mod uri;
 
 pub use error::{CodeInfo, ErrorClass, ErrorCode, ErrorEnvelope, ToEnvelope, TypesError, codes};
 pub use event::{Event, EventKind, EventPayload};
@@ -58,6 +59,7 @@ pub use redact::{RedactMode, Redacted, redact_url};
 pub use secret::SecretString;
 pub use segment::{Segment, SegmentState};
 pub use state::{JobState, StateCause, TransitionActor, TransitionDef, TransitionError};
-pub use storage::{AuditHead, FileId, OsMetadataKind, OsMetadataMode};
+pub use storage::{AuditHead, FileId, OsMetadataKind, OsMetadataMode, VerificationBasis};
 pub use timestamp::Timestamp;
 pub use units::{ByteRange, Hex256};
+pub use uri::{AirKissProfile, AirKissUri, OciRef, PirQueryRef, ResourceUri};

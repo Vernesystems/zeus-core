@@ -414,7 +414,8 @@ impl zeus_http::Sink for CommitSink {
             self.network_bytes
                 .fetch_add(count as u64, Ordering::Relaxed);
             // The last block waits for a successful response EOF, so it cannot finalize the job
-            // before body overrun/early-close checks. Earlier complete units have bound validators.
+            // before body overrun/early-close checks. Earlier complete units enter CommitBatcher
+            // via Engine::commit().
             if self.cursor - self.block_start == unit && self.cursor < self.range.end {
                 self.finish()
                     .await

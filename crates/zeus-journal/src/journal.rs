@@ -247,12 +247,26 @@ impl Journal {
         now: Timestamp,
         guard: &mut dyn FnMut(&dyn ReadTxn, &JobRecord) -> JournalResult<bool>,
     ) -> JournalResult<RoundOutcome> {
+        self.commit_round_unit_guarded(units, now, &mut |txn, record, _| guard(txn, record))
+    }
+
+    /// Like [`Self::commit_round_guarded`], additionally passing each [`CommitUnit`] to `guard`
+    /// so batch committers can enforce per-unit byte budgets and authority checks inside one
+    /// serialized `Durability::Immediate` transaction.
+    pub fn commit_round_unit_guarded(
+        &self,
+        units: &[CommitUnit],
+        now: Timestamp,
+        guard: &mut dyn FnMut(&dyn ReadTxn, &JobRecord, &CommitUnit) -> JournalResult<bool>,
+    ) -> JournalResult<RoundOutcome> {
         crate::fault::check(
             self.faults.as_ref(),
             crate::fault::CrashPoint::AfterSyncBeforeCommit,
         )?;
         let outcome = self.transact(|txn| {
             let mut outcome = RoundOutcome::default();
+            let mut progress_before =
+                std::collections::BTreeMap::<JobId, (u64, u64, Timestamp)>::new();
             for unit in units {
                 let Some(mut record) = txn.job(unit.job_id)? else {
                     outcome.discarded.push(*unit);
@@ -261,7 +275,7 @@ impl Journal {
                 if txn.meta()?.kill_switch_engaged()
                     || record.internal.epoch != unit.epoch
                     || record.job.state != JobState::Downloading
-                    || !guard(txn, &record)?
+                    || !guard(txn, &record, unit)?
                 {
                     outcome.discarded.push(*unit);
                     continue;
@@ -274,6 +288,11 @@ impl Journal {
                 {
                     return Err(JournalError::Invariant("commit unit outside resource"));
                 }
+                progress_before.entry(unit.job_id).or_insert((
+                    record.job.progress.bytes_done,
+                    record.job.progress.rate_ewma,
+                    record.job.progress.updated_at,
+                ));
                 let added = txn.insert_range(unit.job_id, unit.range, unit.epoch)?;
                 if let Some(crc32c) = unit.crc32c {
                     txn.put_unit_crc(&crate::records::UnitCrcRow {
@@ -310,6 +329,7 @@ impl Journal {
                     record.job.state = JobState::Verifying;
                     record.job.state_since = now;
                     record.job.progress.rate_ewma = 0;
+                    record.job.progress.eta_s = None;
                     record.job.progress.segments_active = 0;
                     let state_event = txn.append_event(
                         now,
@@ -336,6 +356,33 @@ impl Journal {
                 }
                 txn.put_job(&record)?;
                 outcome.acknowledged.push(*unit);
+            }
+            for (job_id, (prev_done, prev_rate, prev_updated)) in progress_before {
+                let Some(mut record) = txn.job(job_id)? else {
+                    continue;
+                };
+                if record.job.state == JobState::Downloading {
+                    let elapsed = now
+                        .duration_since(prev_updated)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .max(1) as u64;
+                    let sample = record
+                        .job
+                        .progress
+                        .bytes_done
+                        .saturating_sub(prev_done)
+                        .saturating_mul(1000)
+                        / elapsed;
+                    record.job.progress.rate_ewma = (prev_rate.saturating_mul(4) + sample) / 5;
+                    record.job.progress.eta_s = zeus_types::Progress::compute_eta_s(
+                        record.job.progress.bytes_done,
+                        record.job.progress.bytes_total,
+                        record.job.progress.rate_ewma,
+                    );
+                    record.job.progress.updated_at = now;
+                    txn.put_job(&record)?;
+                }
             }
             crate::fault::check(self.faults.as_ref(), crate::fault::CrashPoint::DuringCommit)?;
             Ok(outcome)

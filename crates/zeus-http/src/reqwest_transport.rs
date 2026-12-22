@@ -38,6 +38,37 @@ impl ReqwestTransport {
         if !config.http2 {
             builder = builder.http1_only();
         }
+        if let Some(ca_pem) = &config.tls.custom_ca_bundle_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(ca_pem.as_bytes())
+                .map_err(|_| HttpError::Invalid("invalid custom root CA PEM bundle"))?;
+            if certs.is_empty() {
+                return Err(HttpError::Invalid(
+                    "custom root CA PEM bundle contains no certificates",
+                ));
+            }
+            builder = if config.tls.use_system_roots {
+                builder.tls_certs_merge(certs)
+            } else {
+                builder.tls_certs_only(certs)
+            };
+        } else if !config.tls.use_system_roots {
+            return Err(HttpError::Invalid(
+                "use_system_roots=false requires custom_ca_bundle_pem",
+            ));
+        }
+        if let Some(identity) = &config.tls.client_identity {
+            let mut combined = zeroize::Zeroizing::new(Vec::with_capacity(
+                identity.cert_pem.len() + identity.key_pem.len() + 2,
+            ));
+            combined.extend_from_slice(identity.cert_pem.as_bytes());
+            if !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(identity.key_pem.expose().as_bytes());
+            let reqwest_id = reqwest::Identity::from_pem(&combined)
+                .map_err(|_| HttpError::Invalid("invalid client mTLS PEM identity"))?;
+            builder = builder.identity(reqwest_id);
+        }
         let client = builder
             .build()
             .map_err(|_| HttpError::Invalid("the HTTP client could not be built"))?;
@@ -193,6 +224,97 @@ mod tests {
         assert!(
             ReqwestTransport::new(&ClientConfig {
                 proxy: ProxyConfig::Url("not a url".into()),
+                ..ClientConfig::default()
+            })
+            .is_err()
+        );
+    }
+
+    const TEST_CA_AND_CLIENT_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBhTCCASugAwIBAgIUHentgZkh4U1WAFtkRJ4aC8s/roAwCgYIKoZIzj0EAwIw\n\
+FzEVMBMGA1UEAwwMemV1cy10ZXN0LWNhMCAXDTI2MTIyMjA2MDQwM1oYDzIwOTUw\n\
+NjAzMDYwNDAzWjAXMRUwEwYDVQQDDAx6ZXVzLXRlc3QtY2EwWTATBgcqhkjOPQIB\n\
+BggqhkjOPQMBBwNCAAQe2oa+OCu1nccHjAcPb4sBkBy98bSZur3bHt725PvuPs8P\n\
+TzZw4VYG3ZCYxuC/7MkLqxEdqPoqayBHNCgXX/mto1MwUTAdBgNVHQ4EFgQUCV9r\n\
+neR253GhnTUitoS5Bnkw4vIwHwYDVR0jBBgwFoAUCV9rneR253GhnTUitoS5Bnkw\n\
+4vIwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBFAiEAt9IxWtanlHt7\n\
+rXzoEHm6pMAdrWbMPmqQXdn4F60gU7ACICkILRCNklA5cf0WiNiiMfEZAt3H5pFd\n\
+76G1D/gZiD6C\n\
+-----END CERTIFICATE-----\n";
+
+    const TEST_CLIENT_KEY_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgwAHN48EfmKoDsfOt\n\
+Y5CFRHKU0L+XPyPR9+LzksoXvLmhRANCAAQe2oa+OCu1nccHjAcPb4sBkBy98bSZ\n\
+ur3bHt725PvuPs8PTzZw4VYG3ZCYxuC/7MkLqxEdqPoqayBHNCgXX/mt\n\
+-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn custom_ca_bundle_and_client_mtls_identity_configure_rustls() {
+        use crate::client::{ClientIdentity, TlsConfig};
+
+        // Merged custom CA + system roots.
+        ReqwestTransport::new(&ClientConfig {
+            tls: TlsConfig {
+                custom_ca_bundle_pem: Some(TEST_CA_AND_CLIENT_CERT_PEM.into()),
+                use_system_roots: true,
+                client_identity: None,
+            },
+            ..ClientConfig::default()
+        })
+        .expect("custom CA merged with system roots builds");
+
+        // Exclusive enterprise CA + client mTLS identity.
+        let id = ClientIdentity::from_pem(TEST_CA_AND_CLIENT_CERT_PEM, TEST_CLIENT_KEY_PEM);
+        assert!(
+            !format!("{id:?}").contains("MIGHAgEAMBMG"),
+            "Debug must never expose private key material"
+        );
+        ReqwestTransport::new(&ClientConfig {
+            tls: TlsConfig {
+                custom_ca_bundle_pem: Some(TEST_CA_AND_CLIENT_CERT_PEM.into()),
+                use_system_roots: false,
+                client_identity: Some(id),
+            },
+            ..ClientConfig::default()
+        })
+        .expect("exclusive custom CA with mTLS client identity builds");
+
+        // Empty or malformed CA PEM fails closed.
+        assert!(
+            ReqwestTransport::new(&ClientConfig {
+                tls: TlsConfig {
+                    custom_ca_bundle_pem: Some("not a pem".into()),
+                    use_system_roots: true,
+                    client_identity: None,
+                },
+                ..ClientConfig::default()
+            })
+            .is_err()
+        );
+
+        // Disabling system roots without a custom CA fails closed.
+        assert!(
+            ReqwestTransport::new(&ClientConfig {
+                tls: TlsConfig {
+                    custom_ca_bundle_pem: None,
+                    use_system_roots: false,
+                    client_identity: None,
+                },
+                ..ClientConfig::default()
+            })
+            .is_err()
+        );
+
+        // Malformed client mTLS identity fails closed.
+        assert!(
+            ReqwestTransport::new(&ClientConfig {
+                tls: TlsConfig {
+                    custom_ca_bundle_pem: None,
+                    use_system_roots: true,
+                    client_identity: Some(ClientIdentity::from_pem("bad cert", "bad key")),
+                },
                 ..ClientConfig::default()
             })
             .is_err()
