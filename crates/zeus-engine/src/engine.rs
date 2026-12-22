@@ -18,10 +18,10 @@ use crate::config::{EngineConfig, TransferTuning};
 mod adaptive;
 use crate::error::{EngineError, EngineResult};
 use crate::events::{EngineEvent, EventSubscription};
-use crate::ports::ApprovalPort;
+use crate::ports::{ApprovalPort, IngestTransport, PushReceiver};
 use futures::StreamExt;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -29,7 +29,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use zeus_control::{RandomSource, SharedClock, SystemClock, SystemRandom};
 use zeus_fs::{DataFile, Filesystem, RealFs, WriteRoots};
@@ -38,14 +38,16 @@ use zeus_http::{
     SegmentFetcher, SegmentRequest,
 };
 use zeus_journal::{
-    CommitUnit, InvalidationReason, JobInternal, JobRecord, Journal, ResumeRecheck,
+    CommitBatcher, CommitUnit, InvalidationReason, JobInternal, JobRecord, Journal, ResumeRecheck,
     TransitionRequest,
 };
 use zeus_session::{ConsentStore, InMemoryConsentStore, ProxyFetch, SessionProvider};
 use zeus_types::event::*;
 use zeus_types::*;
 use zeus_verify::AuditSink;
+use zeus_verify::cdr::{CdrAction, CdrInput, SanitizerPipeline};
 use zeus_verify::content::{ContentDetector, InferDetector};
+use zeus_verify::quarantine::QuarantinePolicy;
 
 /// Collects the engine's dependencies. Only the journal is mandatory; everything else has a default
 /// or is optional (no session provider means jobs that need a session wait in `awaiting_session`).
@@ -65,7 +67,10 @@ pub struct EngineBuilder {
     pub(crate) audit: Option<Arc<dyn AuditSink>>,
     pub(crate) approvals: Option<Arc<dyn ApprovalPort>>,
     pub(crate) detector: Arc<dyn ContentDetector>,
+    pub(crate) quarantine_policy: QuarantinePolicy,
+    pub(crate) sanitizer_pipeline: Option<Arc<SanitizerPipeline>>,
     pub(crate) job_transports: Option<Arc<dyn crate::ports::JobTransportFactory>>,
+    pub(crate) ingest_transport: Option<Arc<dyn IngestTransport>>,
 }
 
 impl EngineBuilder {
@@ -89,7 +94,10 @@ impl EngineBuilder {
             audit: None,
             approvals: None,
             detector: Arc::new(InferDetector),
+            quarantine_policy: QuarantinePolicy::default(),
+            sanitizer_pipeline: None,
             job_transports: None,
+            ingest_transport: None,
         }
     }
 
@@ -186,10 +194,32 @@ impl EngineBuilder {
         self
     }
 
+    /// Configures quarantine rules applied during finalization (default: [`QuarantinePolicy::default`]).
+    #[must_use]
+    pub fn quarantine_policy(mut self, policy: QuarantinePolicy) -> Self {
+        self.quarantine_policy = policy;
+        self
+    }
+
+    /// Attaches a mandatory CDR, prompt-injection, and model-weight safety pipeline evaluated in
+    /// [`Engine::finalize`] before any file is published to its destination directory.
+    #[must_use]
+    pub fn sanitizer_pipeline(mut self, pipeline: Arc<SanitizerPipeline>) -> Self {
+        self.sanitizer_pipeline = Some(pipeline);
+        self
+    }
+
     /// Inject per-job transports enforcing approved workflow network scope on every request.
     #[must_use]
     pub fn job_transports(mut self, factory: Arc<dyn crate::ports::JobTransportFactory>) -> Self {
         self.job_transports = Some(factory);
+        self
+    }
+
+    /// Injects a push-based / unidirectional ingest transport alongside [`HttpTransport`].
+    #[must_use]
+    pub fn ingest_transport(mut self, transport: Arc<dyn IngestTransport>) -> Self {
+        self.ingest_transport = Some(transport);
         self
     }
 
@@ -225,11 +255,13 @@ impl EngineBuilder {
             },
         )?;
         let (events, _) = broadcast::channel(1024);
+        let committer = GroupCommitter::new(self.config.commit)?;
         let engine = Engine {
             inner: Arc::new(EngineInner {
                 slots: Arc::new(Semaphore::new(self.config.limits.concurrent_jobs as usize)),
                 connections: Mutex::new(BTreeMap::new()),
                 concurrency_targets: Mutex::new(BTreeMap::new()),
+                committer: Mutex::new(committer),
                 transfer_tuning: self.transfer_tuning,
                 config: self.config,
                 clock: self.clock,
@@ -248,9 +280,12 @@ impl EngineBuilder {
                 proxy: self.proxy,
                 consent: self.consent,
                 detector: self.detector,
+                quarantine_policy: self.quarantine_policy,
+                sanitizer_pipeline: self.sanitizer_pipeline,
                 approvals: self.approvals,
                 audit: self.audit,
                 job_transports: self.job_transports,
+                ingest_transport: self.ingest_transport,
             }),
         };
         for record in engine.inner.journal.list_incomplete()? {
@@ -291,6 +326,7 @@ struct EngineInner {
     // Bounded independent origin budgets; idle entries can be evicted without affecting active work.
     connections: Mutex<BTreeMap<String, Arc<adaptive::HostBudget>>>,
     concurrency_targets: Mutex<BTreeMap<String, u32>>,
+    committer: Mutex<GroupCommitter>,
     transfer_tuning: TransferTuning,
     running: Mutex<BTreeMap<JobId, Running>>,
     stopping: AtomicBool,
@@ -301,13 +337,40 @@ struct EngineInner {
     proxy: Option<Arc<dyn ProxyFetch>>,
     consent: Arc<dyn ConsentStore>,
     detector: Arc<dyn ContentDetector>,
+    quarantine_policy: QuarantinePolicy,
+    sanitizer_pipeline: Option<Arc<SanitizerPipeline>>,
     job_transports: Option<Arc<dyn crate::ports::JobTransportFactory>>,
+    ingest_transport: Option<Arc<dyn IngestTransport>>,
     approvals: Option<Arc<dyn ApprovalPort>>,
     audit: Option<Arc<dyn AuditSink>>,
 }
 struct Running {
     cancel: CancellationToken,
     done: watch::Receiver<bool>,
+}
+struct PendingCommit {
+    file: Arc<dyn DataFile>,
+    waiter: oneshot::Sender<EngineResult<()>>,
+}
+struct GroupCommitter {
+    batcher: CommitBatcher,
+    origin: tokio::time::Instant,
+    pending: Vec<PendingCommit>,
+    flushing: bool,
+    flush_requested: bool,
+    timer_armed: bool,
+}
+impl GroupCommitter {
+    fn new(policy: zeus_journal::CommitPolicy) -> EngineResult<Self> {
+        Ok(Self {
+            batcher: CommitBatcher::new(policy)?,
+            origin: tokio::time::Instant::now(),
+            pending: Vec::new(),
+            flushing: false,
+            flush_requested: false,
+            timer_armed: false,
+        })
+    }
 }
 struct ShutdownNotice {
     reason: StopReason,
@@ -336,7 +399,7 @@ async fn blocking<T: Send + 'static>(
 impl Engine {
     /// Validates and durably accepts one download, scoped by the authenticated caller.
     pub async fn enqueue(&self, request: EnqueueRequest) -> EngineResult<EnqueueOutcome> {
-        self.enqueue_inner(request, false).await
+        self.enqueue_inner(request, false, true).await
     }
     /// Reserve and commit a job in `paused` state without starting any worker.
     ///
@@ -355,12 +418,255 @@ impl Engine {
                 "held admission does not support browser or session authority",
             ));
         }
-        self.enqueue_inner(request, true).await
+        self.enqueue_inner(request, true, true).await
+    }
+    /// Ingests a file from the configured [`IngestTransport`] through Zeus's durable
+    /// `DataFile`, `RangeSet`, `Journal`, `Verify`, and `AuditLog` pipeline.
+    pub async fn ingest_via_transport(&self, request: EnqueueRequest) -> EngineResult<Job> {
+        let transport = self.inner.ingest_transport.clone().ok_or_else(|| {
+            rejected(
+                codes::API_INVALID_PARAMS,
+                "no push ingest transport is configured on this engine",
+            )
+        })?;
+        let outcome = self.enqueue_inner(request, false, false).await?;
+        let id = outcome.job.id;
+        let receiver = match transport.open_receiver(id, &outcome.job.spec).await {
+            Ok(rx) => rx,
+            Err(env) => {
+                let _ = self.fail(id, env.clone());
+                return Err(EngineError::Rejected(env));
+            }
+        };
+        self.drive_push_job(id, receiver).await
+    }
+    /// Ingests push-received or unidirectional diode-decoded chunks through Zeus's durable
+    /// `DataFile`, `RangeSet`, `Journal`, `Verify`, and `AuditLog` pipeline.
+    pub async fn ingest_push(
+        &self,
+        request: EnqueueRequest,
+        receiver: Box<dyn PushReceiver>,
+    ) -> EngineResult<Job> {
+        let outcome = self.enqueue_inner(request, false, false).await?;
+        self.drive_push_job(outcome.job.id, receiver).await
+    }
+    async fn drive_push_job(
+        &self,
+        id: JobId,
+        mut receiver: Box<dyn PushReceiver>,
+    ) -> EngineResult<Job> {
+        let cancel = CancellationToken::new();
+        let res = self.run_push_receiver(id, receiver.as_mut(), &cancel).await;
+        match res {
+            Ok(()) => self.get(id).await,
+            Err(err) => {
+                let env = err.to_envelope();
+                let _ = self.fail(id, env);
+                Err(err)
+            }
+        }
+    }
+    async fn run_push_receiver(
+        &self,
+        id: JobId,
+        receiver: &mut dyn PushReceiver,
+        cancel: &CancellationToken,
+    ) -> EngineResult<()> {
+        if cancel.is_cancelled() {
+            return Err(HttpError::Canceled.into());
+        }
+        self.ensure_running()?;
+        let mut record = self.record(id)?;
+        self.inner
+            .roots
+            .root_for(Path::new(&record.internal.dest_path))?
+            .check_existing(Path::new(&record.internal.dest_path))?;
+        record = self.transition(
+            id,
+            "S03",
+            TransitionActor::Engine,
+            StateCause::Scheduler,
+            vec![],
+            vec![],
+            |r| {
+                r.job.retry.attempt += 1;
+                Ok(())
+            },
+        )?;
+        let meta = receiver.metadata().await.map_err(EngineError::Rejected)?;
+        if let Some(expected) = record.job.spec.expected_size
+            && let Some(declared) = meta.total_bytes
+            && expected != declared
+        {
+            return Err(rejected(
+                codes::INTEGRITY_SIZE_MISMATCH,
+                "received file size does not match expected size",
+            ));
+        }
+        if let Some(spec_sha) = record.job.spec.expected_sha256
+            && let Some(meta_sha) = meta.expected_sha256
+            && spec_sha != meta_sha
+        {
+            return Err(rejected(
+                codes::INTEGRITY_HASH_MISMATCH,
+                "received file checksum does not match expected checksum",
+            ));
+        }
+        let expected_total = record.job.spec.expected_size.or(meta.total_bytes);
+        let record_for_file = self.record(id)?;
+        let fs = self.inner.fs.clone();
+        let file: Arc<dyn DataFile> = blocking(move || {
+            let path = Path::new(&record_for_file.internal.zpart_path);
+            let opened = fs.create_new(path)?;
+            Ok(Arc::from(opened))
+        })
+        .await?;
+        let file_id = file.file_id()?;
+        let filename_val = meta.filename.clone().unwrap_or_else(|| {
+            Path::new(&record.internal.dest_path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+        let probe = ProbeResult {
+            probed_at: self.inner.clock.now(),
+            method: ProbeMethod::GetStream,
+            transport: Transport::Direct,
+            http_version: None,
+            status: 200,
+            final_url_redacted: Some(record.job.spec.url.redact(RedactMode::Log)),
+            redirects: 0,
+            range_support: if expected_total.is_some() {
+                RangeSupport::Verified
+            } else {
+                RangeSupport::Unknown
+            },
+            total_bytes: expected_total,
+            content_type: meta.content_type.clone(),
+            content_encoding: None,
+            filename: ResolvedFilename {
+                value: filename_val,
+                source: zeus_types::job::FilenameSource::UserSpec,
+            },
+            validators: meta.validators.clone(),
+            requires_session: false,
+            interstitial_suspected: false,
+        };
+        record = self.transition(
+            id,
+            "S10",
+            TransitionActor::Engine,
+            StateCause::ProbeOk,
+            vec![
+                JobProbedData {
+                    probe: probe.clone(),
+                }
+                .into(),
+            ],
+            vec![],
+            |r| {
+                r.job.transport = Transport::Direct;
+                r.job.probe = Some(probe.clone());
+                r.job.progress.bytes_total = expected_total;
+                r.internal.zpart_file_id = Some(file_id.clone());
+                r.internal.total_bytes = expected_total;
+                r.internal.bound_validators = meta.validators.clone();
+                r.internal.range_support = probe.range_support;
+                if r.job.spec.expected_sha256.is_none() {
+                    r.job.spec.expected_sha256 = meta.expected_sha256;
+                }
+                Ok(())
+            },
+        )?;
+
+        let mut max_end = 0u64;
+        while let Some(chunk) = receiver
+            .next_chunk(cancel)
+            .await
+            .map_err(EngineError::Rejected)?
+        {
+            if cancel.is_cancelled() {
+                return Err(HttpError::Canceled.into());
+            }
+            if chunk.data.is_empty() {
+                continue;
+            }
+            let len = chunk.data.len() as u64;
+            let end = chunk.offset.checked_add(len).ok_or_else(|| {
+                rejected(
+                    codes::INTEGRITY_RANGE_OVERRUN,
+                    "received chunk offset overflow",
+                )
+            })?;
+            if expected_total.is_some_and(|total| end > total) {
+                return Err(rejected(
+                    codes::INTEGRITY_RANGE_OVERRUN,
+                    "received data exceeds expected file size",
+                ));
+            }
+            let crc = crc32c::crc32c(&chunk.data);
+            let writer = file.clone();
+            let offset = chunk.offset;
+            let bytes = chunk.data;
+            blocking(move || {
+                writer.write_all_at(offset, &bytes)?;
+                Ok(())
+            })
+            .await?;
+            self.commit(
+                file.clone(),
+                id,
+                record.internal.epoch,
+                ByteRange::new(offset, end).map_err(|_| internal())?,
+                crc,
+            )
+            .await?;
+            max_end = max_end.max(end);
+        }
+
+        let final_total = expected_total.unwrap_or(max_end);
+        let committed = self.inner.journal.committed(id)?;
+        if final_total > 0 && !committed.is_complete(final_total) {
+            return Err(rejected(
+                codes::NET_PREMATURE_EOF,
+                "transfer ended with missing byte ranges",
+            ));
+        }
+        if self.record(id)?.job.state == JobState::Downloading {
+            self.inner.journal.transact(|t| {
+                let mut r = t
+                    .job(id)?
+                    .ok_or(zeus_journal::JournalError::Invariant("missing job"))?;
+                r.internal.total_bytes = Some(final_total);
+                r.internal.eof_size = Some(final_total);
+                r.internal.data_complete = true;
+                r.job.progress.bytes_total = Some(final_total);
+                t.put_job(&r)
+            })?;
+            self.transition(
+                id,
+                "S20",
+                TransitionActor::Engine,
+                StateCause::AllCommitted,
+                vec![],
+                vec![],
+                |_| Ok(()),
+            )?;
+        }
+        self.finalize_with_expected(
+            id,
+            Some(file),
+            meta.expected_blake3,
+            meta.verification_basis,
+        )
+        .await
     }
     async fn enqueue_inner(
         &self,
         mut request: EnqueueRequest,
         held: bool,
+        auto_start: bool,
     ) -> EngineResult<EnqueueOutcome> {
         let _gate = self.inner.gate.lock().await;
         if self.inner.stopping.load(Ordering::Acquire) {
@@ -661,7 +967,7 @@ impl Engine {
             Ok(events)
         })?;
         self.publish(event);
-        if job.state == JobState::Queued {
+        if job.state == JobState::Queued && auto_start {
             self.start(id);
         }
         Ok(EnqueueOutcome {
@@ -1682,6 +1988,7 @@ impl Engine {
                 }
             }
         }
+        self.flush_commit_batch();
         announced
     }
     fn effective_grant(
@@ -2357,7 +2664,10 @@ impl Engine {
                             "session lease expired during transfer",
                         ));
                     }
-                    let next = tokio::select! { biased; _ = cancel.cancelled() => return Err(HttpError::Canceled.into()), chunk = body.next() => chunk };
+                    let next = tokio::select! { biased; _ = cancel.cancelled() => {
+                        self.flush_commit_batch();
+                        return Err(HttpError::Canceled.into());
+                    }, chunk = body.next() => chunk };
                     let Some(chunk) = next else {
                         break;
                     };
@@ -2385,6 +2695,7 @@ impl Engine {
                             buffer.extend_from_slice(&part[..count]);
                             part = &part[count..];
                             if buffer.len() as u64 == self.inner.config.commit.commit_unit_bytes {
+                                let unit_len = buffer.len() as u64;
                                 self.write_unit(
                                     file.clone(),
                                     id,
@@ -2393,7 +2704,7 @@ impl Engine {
                                     std::mem::take(&mut buffer),
                                 )
                                 .await?;
-                                offset += self.inner.config.commit.commit_unit_bytes;
+                                offset += unit_len;
                             }
                         }
                     }
@@ -2462,7 +2773,312 @@ impl Engine {
         self.commit(file, id, epoch, ByteRange { start: offset, end }, crc)
             .await
     }
-    async fn commit(
+    pub(crate) fn enqueue_commit(
+        &self,
+        file: Arc<dyn DataFile>,
+        id: JobId,
+        epoch: u32,
+        range: ByteRange,
+        crc: u32,
+        flush_now: bool,
+    ) -> oneshot::Receiver<EngineResult<()>> {
+        let (tx, rx) = oneshot::channel();
+        let unit = CommitUnit {
+            job_id: id,
+            range,
+            epoch,
+            crc32c: self.inner.config.commit.unit_crc.then_some(crc),
+        };
+        let mut launch: Option<(Vec<CommitUnit>, Vec<PendingCommit>)> = None;
+        let mut arm_timer = false;
+        {
+            let mut state = self
+                .inner
+                .committer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = state.origin.elapsed();
+            state.batcher.push(unit, now);
+            state.pending.push(PendingCommit { file, waiter: tx });
+            if flush_now {
+                state.flush_requested = true;
+            }
+            // Leader-follower group commit backed by `CommitBatcher`:
+            // When idle, launch immediately so single-stream latency stays minimal and partial
+            // durable progress is promptly visible; while a round is executing (`flushing = true`),
+            // concurrent arrivals accumulate in `CommitBatcher` and commit together in the next
+            // single `sync_data` + `Durability::Immediate` round.
+            if !state.flushing {
+                state.flushing = true;
+                state.flush_requested = false;
+                let units = state.batcher.take_round();
+                let entries = std::mem::take(&mut state.pending);
+                launch = Some((units, entries));
+            } else if !state.timer_armed {
+                state.timer_armed = true;
+                arm_timer = true;
+            }
+        }
+        if let Some((units, entries)) = launch {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.drive_commit_rounds(units, entries).await;
+            });
+        } else if arm_timer {
+            let engine = self.clone();
+            let delay = self.inner.config.commit.group_commit;
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                engine.timer_flush_commit_batch();
+            });
+        }
+        rx
+    }
+    pub(crate) fn flush_commit_batch(&self) {
+        let launch = {
+            let mut state = self
+                .inner
+                .committer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.pending.is_empty() {
+                None
+            } else if state.flushing {
+                state.flush_requested = true;
+                None
+            } else {
+                state.flushing = true;
+                state.flush_requested = false;
+                let units = state.batcher.take_round();
+                let entries = std::mem::take(&mut state.pending);
+                Some((units, entries))
+            }
+        };
+        if let Some((units, entries)) = launch {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.drive_commit_rounds(units, entries).await;
+            });
+        }
+    }
+    fn timer_flush_commit_batch(&self) {
+        let launch = {
+            let mut state = self
+                .inner
+                .committer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.timer_armed = false;
+            let now = state.origin.elapsed();
+            if state.pending.is_empty() || state.flushing {
+                None
+            } else if state.flush_requested || state.batcher.should_flush(now) {
+                state.flushing = true;
+                state.flush_requested = false;
+                let units = state.batcher.take_round();
+                let entries = std::mem::take(&mut state.pending);
+                Some((units, entries))
+            } else {
+                state.timer_armed = true;
+                let engine = self.clone();
+                let delay = self.inner.config.commit.group_commit;
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    engine.timer_flush_commit_batch();
+                });
+                None
+            }
+        };
+        if let Some((units, entries)) = launch {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.drive_commit_rounds(units, entries).await;
+            });
+        }
+    }
+    async fn drive_commit_rounds(
+        &self,
+        mut units: Vec<CommitUnit>,
+        mut entries: Vec<PendingCommit>,
+    ) {
+        loop {
+            self.execute_commit_round(units, entries).await;
+            let next = {
+                let mut state = self
+                    .inner
+                    .committer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let now = state.origin.elapsed();
+                if !state.pending.is_empty()
+                    && (state.flush_requested
+                        || state.batcher.should_flush(now)
+                        || state.pending.len() >= 2)
+                {
+                    state.flush_requested = false;
+                    let next_units = state.batcher.take_round();
+                    let next_entries = std::mem::take(&mut state.pending);
+                    Some((next_units, next_entries))
+                } else if !state.pending.is_empty() {
+                    // Drain any single unit queued while this round ran so waiters are never
+                    // stranded waiting for an idle timer.
+                    state.flush_requested = false;
+                    let next_units = state.batcher.take_round();
+                    let next_entries = std::mem::take(&mut state.pending);
+                    Some((next_units, next_entries))
+                } else {
+                    state.flushing = false;
+                    None
+                }
+            };
+            match next {
+                Some((u, e)) => {
+                    units = u;
+                    entries = e;
+                }
+                None => break,
+            }
+        }
+    }
+    async fn execute_commit_round(&self, units: Vec<CommitUnit>, entries: Vec<PendingCommit>) {
+        let engine = self.clone();
+        let files: Vec<Arc<dyn DataFile>> = {
+            let mut seen = BTreeSet::new();
+            let mut unique = Vec::new();
+            for entry in &entries {
+                let ptr = Arc::as_ptr(&entry.file).cast::<()>() as usize;
+                if seen.insert(ptr) {
+                    unique.push(entry.file.clone());
+                }
+            }
+            unique
+        };
+        let round_result = blocking(move || {
+            engine.ensure_running()?;
+            // Step C2: sync every touched data file once before committing the batch.
+            for file in &files {
+                file.sync_data()?;
+            }
+            let before = engine.inner.journal.meta()?.last_event_seq;
+            let now = engine.inner.clock.now();
+            let mut policy_errors: BTreeMap<usize, ErrorEnvelope> = BTreeMap::new();
+            let (outcome, acked_indices) = engine.inner.journal.commit_round_indexed_guarded(
+                &units,
+                now,
+                &mut |idx, txn, record, unit| {
+                    if let Some(factory) = &engine.inner.job_transports
+                        && let Err(error) = factory.validate_job_commit(
+                            unit.job_id,
+                            &record.job.spec,
+                            txn,
+                            unit.range,
+                        )
+                    {
+                        policy_errors.insert(idx, error);
+                        return Ok(false);
+                    }
+                    if let Some(origin) = &record.job.spec.session_origin {
+                        let grants = txn.grants()?;
+                        let allowed = matches!(
+                            resolve_grant(
+                                grants.iter(),
+                                origin,
+                                Some(unit.job_id),
+                                record.job.spec.source.run_id,
+                                now
+                            ),
+                            GrantResolution::Allowed(_)
+                        ) || matches!(
+                            engine.inner.consent.resolve(
+                                origin,
+                                Some(unit.job_id),
+                                record.job.spec.source.run_id,
+                                now
+                            ),
+                            Ok(zeus_session::consent::Resolution::Allowed(_))
+                        );
+                        if !allowed {
+                            policy_errors.insert(
+                                idx,
+                                ErrorEnvelope::from_code(
+                                    codes::POLICY_APPROVAL_DENIED,
+                                    "session grant is no longer effective",
+                                ),
+                            );
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            let events = engine
+                .inner
+                .journal
+                .read(|t| t.events_since(EventSeq::new(before).ok(), 1024))?;
+            engine.publish(events);
+            let mut touched_jobs = BTreeSet::new();
+            for unit in &outcome.acknowledged {
+                touched_jobs.insert(unit.job_id);
+            }
+            if !touched_jobs.is_empty() {
+                let last_seq = engine.inner.journal.meta()?.last_event_seq;
+                let progress_events = engine.inner.journal.read(|t| {
+                    let mut evs = Vec::with_capacity(touched_jobs.len());
+                    for job_id in &touched_jobs {
+                        if let Some(rec) = t.job(*job_id)? {
+                            evs.push(
+                                Event::ephemeral(
+                                    last_seq,
+                                    now,
+                                    JobProgressData {
+                                        progress: rec.job.progress,
+                                    },
+                                )
+                                .with_job(*job_id),
+                            );
+                        }
+                    }
+                    Ok(evs)
+                })?;
+                engine.publish(progress_events);
+            }
+            Ok((acked_indices, policy_errors))
+        })
+        .await;
+        match round_result {
+            Ok((acked_indices, mut policy_errors)) => {
+                let acked: BTreeSet<usize> = acked_indices.into_iter().collect();
+                for (idx, entry) in entries.into_iter().enumerate() {
+                    let res = if let Some(err) = policy_errors.remove(&idx) {
+                        Err(EngineError::Rejected(err))
+                    } else if acked.contains(&idx) {
+                        Ok(())
+                    } else {
+                        Err(HttpError::Canceled.into())
+                    };
+                    let _ = entry.waiter.send(res);
+                }
+            }
+            Err(error) => {
+                let is_shutdown = matches!(error, EngineError::ShuttingDown);
+                let envelope = error.to_envelope();
+                let mut first = Some(error);
+                for entry in entries {
+                    let err = if let Some(e) = first.take() {
+                        e
+                    } else if is_shutdown {
+                        EngineError::ShuttingDown
+                    } else {
+                        EngineError::Rejected(envelope.clone())
+                    };
+                    let _ = entry.waiter.send(Err(err));
+                }
+            }
+        }
+    }
+    /// Commits one written range through the [`CommitBatcher`]-backed group committer and awaits
+    /// durability (`sync_data` + single `Durability::Immediate` transaction).
+    pub(crate) async fn commit(
         &self,
         file: Arc<dyn DataFile>,
         id: JobId,
@@ -2470,114 +3086,19 @@ impl Engine {
         range: ByteRange,
         crc: u32,
     ) -> EngineResult<()> {
-        let engine = self.clone();
-        blocking(move || {
-            engine.ensure_running()?;
-            let current = engine.record(id)?;
-            if let Some(origin) = &current.job.spec.session_origin
-                && !matches!(
-                    engine.effective_grant(origin, Some(id), current.job.spec.source.run_id)?,
-                    zeus_session::consent::Resolution::Allowed(_)
-                )
-            {
-                return Err(rejected(
-                    codes::POLICY_APPROVAL_DENIED,
-                    "session grant is no longer effective",
-                ));
-            }
-            file.sync_data()?;
-            let progress_before = engine.record(id)?.job.progress;
-            let before = engine.inner.journal.meta()?.last_event_seq;
-            let now = engine.inner.clock.now();
-            let mut policy_error = None;
-            let outcome = engine.inner.journal.commit_round_guarded(
-                &[CommitUnit {
-                    job_id: id,
-                    range,
-                    epoch,
-                    crc32c: Some(crc),
-                }],
-                now,
-                &mut |txn, record| {
-                    if let Some(factory) = &engine.inner.job_transports
-                        && let Err(error) =
-                            factory.validate_job_commit(id, &record.job.spec, txn, range)
-                    {
-                        policy_error = Some(error);
-                        return Ok(false);
-                    }
-                    if let Some(origin) = &record.job.spec.session_origin {
-                        let grants = txn.grants()?;
-                        return Ok(matches!(
-                            resolve_grant(
-                                grants.iter(),
-                                origin,
-                                Some(id),
-                                record.job.spec.source.run_id,
-                                now
-                            ),
-                            GrantResolution::Allowed(_)
-                        ));
-                    }
-                    Ok(true)
-                },
-            )?;
-            if let Some(error) = policy_error {
-                return Err(EngineError::Rejected(error));
-            }
-            if !outcome.discarded.is_empty() {
-                return Err(HttpError::Canceled.into());
-            }
-            let events = engine
-                .inner
-                .journal
-                .read(|t| t.events_since(EventSeq::new(before).ok(), 1024))?;
-            engine.publish(events);
-            let now = engine.inner.clock.now();
-            let progress = engine.inner.journal.transact(|t| {
-                let mut r = t
-                    .job(id)?
-                    .ok_or(zeus_journal::JournalError::Invariant("missing job"))?;
-                let elapsed = now
-                    .duration_since(progress_before.updated_at)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .max(1) as u64;
-                let sample = r
-                    .job
-                    .progress
-                    .bytes_done
-                    .saturating_sub(progress_before.bytes_done)
-                    .saturating_mul(1000)
-                    / elapsed;
-                r.job.progress.rate_ewma = if r.job.state == JobState::Downloading {
-                    (progress_before.rate_ewma.saturating_mul(4) + sample) / 5
-                } else {
-                    0
-                };
-                r.job.progress.eta_s = Progress::compute_eta_s(
-                    r.job.progress.bytes_done,
-                    r.job.progress.bytes_total,
-                    r.job.progress.rate_ewma,
-                );
-                r.job.progress.updated_at = now;
-                let p = r.job.progress.clone();
-                t.put_job(&r)?;
-                Ok(p)
-            })?;
-            engine.publish(vec![
-                Event::ephemeral(
-                    engine.inner.journal.meta()?.last_event_seq,
-                    now,
-                    JobProgressData { progress },
-                )
-                .with_job(id),
-            ]);
-            Ok(())
-        })
-        .await
+        let rx = self.enqueue_commit(file, id, epoch, range, crc, true);
+        rx.await.map_err(|_| internal())?
     }
     async fn finalize(&self, id: JobId, opened: Option<Arc<dyn DataFile>>) -> EngineResult<()> {
+        self.finalize_with_expected(id, opened, None, None).await
+    }
+    async fn finalize_with_expected(
+        &self,
+        id: JobId,
+        opened: Option<Arc<dyn DataFile>>,
+        expected_blake3: Option<Hex256>,
+        push_verification_basis: Option<VerificationBasis>,
+    ) -> EngineResult<()> {
         let engine = self.clone();
         blocking(move || {
             let record = engine.record(id)?;
@@ -2590,7 +3111,7 @@ impl Engine {
             if record.internal.zpart_file_id.as_ref() != Some(&identity) {
                 return Err(zeus_fs::FsError::OutsideRoots.into());
             }
-            let (digests, head) = verify_opened_data(file.as_ref())?;
+            let (mut digests, head) = verify_opened_data(file.as_ref())?;
             if record
                 .job
                 .spec
@@ -2614,6 +3135,12 @@ impl Engine {
                     "completed file checksum does not match",
                 ));
             }
+            if expected_blake3.is_some_and(|hash| hash != digests.blake3) {
+                return Err(rejected(
+                    codes::INTEGRITY_HASH_MISMATCH,
+                    "completed file digest does not match expected digest",
+                ));
+            }
             let name = Path::new(&record.internal.dest_path)
                 .file_name()
                 .unwrap_or_default()
@@ -2632,7 +3159,7 @@ impl Engine {
                 },
             )?;
             let origin = record.job.spec.origin();
-            let reasons = zeus_verify::quarantine::evaluate(
+            let mut reasons = zeus_verify::quarantine::evaluate(
                 &zeus_verify::quarantine::QuarantineInput {
                     file_name: &name,
                     verdict,
@@ -2641,8 +3168,215 @@ impl Engine {
                     session_derived: record.job.spec.session_origin.is_some(),
                     av_flagged: false,
                 },
-                &Default::default(),
+                &engine.inner.quarantine_policy,
             )?;
+            let mut verification_basis = push_verification_basis;
+            let mut converter_chain = Vec::new();
+            if let Some(pipeline) = &engine.inner.sanitizer_pipeline {
+                const TAIL_INSPECT_BYTES: usize = 64 * 1024;
+                let cap = pipeline.max_inspect_bytes();
+                let oversized = digests.size_bytes > cap as u64;
+                let to_read = usize::try_from(digests.size_bytes).unwrap_or(cap).min(cap);
+                let mut inspect_buf = vec![0u8; to_read];
+                let mut read_off = 0usize;
+                while read_off < to_read {
+                    let n = file.read_at(read_off as u64, &mut inspect_buf[read_off..])?;
+                    if n == 0 {
+                        inspect_buf.truncate(read_off);
+                        break;
+                    }
+                    read_off += n;
+                }
+                let cdr_input = CdrInput {
+                    file_name: &name,
+                    declared_mime: declared,
+                    detected_mime: detected.as_ref().map(|d| d.mime.as_str()),
+                    bytes: &inspect_buf,
+                    total_size_bytes: digests.size_bytes,
+                    origin: Some(&origin),
+                    attestation: None,
+                    sha256: Some(digests.sha256),
+                    blake3: Some(digests.blake3),
+                };
+                if oversized {
+                    // For oversized files (including multi-GB `.safetensors` / `GGUF`), ALWAYS
+                    // inspect the trailing 64 KiB for appended ZIP EOCD / Central Directory polyglots.
+                    let tail_len =
+                        usize::try_from(digests.size_bytes.min(TAIL_INSPECT_BYTES as u64))
+                            .unwrap_or(TAIL_INSPECT_BYTES);
+                    let tail_start = digests.size_bytes - tail_len as u64;
+                    let mut tail_buf = vec![0u8; tail_len];
+                    let mut tail_off = 0usize;
+                    while tail_off < tail_len {
+                        let n =
+                            file.read_at(tail_start + tail_off as u64, &mut tail_buf[tail_off..])?;
+                        if n == 0 {
+                            tail_buf.truncate(tail_off);
+                            break;
+                        }
+                        tail_off += n;
+                    }
+                    if let Some(polyglot_reason) = zeus_verify::cdr::detect_tail_polyglot(&tail_buf)
+                    {
+                        if let Some(audit) = &engine.inner.audit {
+                            let mut entry = zeus_verify::AuditEntry::new(
+                                engine.inner.clock.now(),
+                                Actor::engine(),
+                                "file.cdr_checked",
+                                zeus_verify::AuditOutcome::Denied,
+                            );
+                            entry.subject.job_id = Some(id);
+                            entry.data.insert(
+                                "action".into(),
+                                serde_json::to_value(CdrAction::Reject)
+                                    .unwrap_or(serde_json::Value::Null),
+                            );
+                            entry
+                                .data
+                                .insert("risk_score".into(), serde_json::Value::from(100u64));
+                            entry
+                                .data
+                                .insert("findings".into(), serde_json::Value::from(1u64));
+                            let _ = audit.append(entry);
+                        }
+                        return Err(EngineError::Rejected(ErrorEnvelope::from_code(
+                            codes::POLICY_QUARANTINE_BLOCKED,
+                            polyglot_reason,
+                        )));
+                    }
+                    // Refuse files requiring full-file text/markup/PDF/ZIP/OLE inspection when
+                    // they exceed the inspection cap rather than inspecting a truncated prefix.
+                    if zeus_verify::cdr::requires_full_file_inspection(&cdr_input) {
+                        if let Some(audit) = &engine.inner.audit {
+                            let mut entry = zeus_verify::AuditEntry::new(
+                                engine.inner.clock.now(),
+                                Actor::engine(),
+                                "file.cdr_checked",
+                                zeus_verify::AuditOutcome::Denied,
+                            );
+                            entry.subject.job_id = Some(id);
+                            entry.data.insert(
+                                "action".into(),
+                                serde_json::to_value(CdrAction::Reject)
+                                    .unwrap_or(serde_json::Value::Null),
+                            );
+                            entry
+                                .data
+                                .insert("risk_score".into(), serde_json::Value::from(100u64));
+                            entry
+                                .data
+                                .insert("findings".into(), serde_json::Value::from(1u64));
+                            let _ = audit.append(entry);
+                        }
+                        return Err(EngineError::Rejected(ErrorEnvelope::from_code(
+                            codes::POLICY_QUARANTINE_BLOCKED,
+                            "file exceeds maximum content inspection size",
+                        )));
+                    }
+                }
+                let report = pipeline.run(&cdr_input)?;
+                // Never silently truncate an oversized file on disk if a stage requested rewrite.
+                if oversized && report.sanitized_bytes.is_some() {
+                    if let Some(audit) = &engine.inner.audit {
+                        let mut entry = zeus_verify::AuditEntry::new(
+                            engine.inner.clock.now(),
+                            Actor::engine(),
+                            "file.cdr_checked",
+                            zeus_verify::AuditOutcome::Denied,
+                        );
+                        entry.subject.job_id = Some(id);
+                        entry.data.insert(
+                            "action".into(),
+                            serde_json::to_value(CdrAction::Reject)
+                                .unwrap_or(serde_json::Value::Null),
+                        );
+                        entry.data.insert(
+                            "risk_score".into(),
+                            serde_json::Value::from(report.total_risk_score.max(100)),
+                        );
+                        entry.data.insert(
+                            "findings".into(),
+                            serde_json::Value::from(report.findings.len() as u64),
+                        );
+                        let _ = audit.append(entry);
+                    }
+                    return Err(EngineError::Rejected(ErrorEnvelope::from_code(
+                        codes::POLICY_QUARANTINE_BLOCKED,
+                        "file exceeds maximum size allowed for in-place content sanitization",
+                    )));
+                }
+                if let Some(audit) = &engine.inner.audit
+                    && (!report.findings.is_empty()
+                        || report.action != CdrAction::Allow
+                        || report.verification_basis.is_some()
+                        || !report.converter_chain.is_empty())
+                {
+                    let mut entry = zeus_verify::AuditEntry::new(
+                        engine.inner.clock.now(),
+                        Actor::engine(),
+                        "file.cdr_checked",
+                        if report.action == CdrAction::Reject {
+                            zeus_verify::AuditOutcome::Denied
+                        } else {
+                            zeus_verify::AuditOutcome::Ok
+                        },
+                    );
+                    entry.subject.job_id = Some(id);
+                    entry.data.insert(
+                        "action".into(),
+                        serde_json::to_value(report.action).unwrap_or(serde_json::Value::Null),
+                    );
+                    entry.data.insert(
+                        "risk_score".into(),
+                        serde_json::Value::from(report.total_risk_score),
+                    );
+                    entry.data.insert(
+                        "findings".into(),
+                        serde_json::Value::from(report.findings.len() as u64),
+                    );
+                    if let Some(basis) = report.verification_basis {
+                        entry.data.insert(
+                            "verification_basis".into(),
+                            serde_json::to_value(basis).unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                    if !report.converter_chain.is_empty() {
+                        entry.data.insert(
+                            "converter_chain".into(),
+                            serde_json::to_value(&report.converter_chain)
+                                .unwrap_or(serde_json::Value::Null),
+                        );
+                    }
+                    let _ = audit.append(entry);
+                }
+                if report.action == CdrAction::Reject {
+                    let msg = report
+                        .rejected_reason
+                        .unwrap_or_else(|| "file blocked by content safety policy".into());
+                    return Err(EngineError::Rejected(ErrorEnvelope::from_code(
+                        codes::POLICY_QUARANTINE_BLOCKED,
+                        msg,
+                    )));
+                }
+                for reason in report.quarantine_reasons {
+                    if !reasons.contains(&reason) {
+                        reasons.push(reason);
+                    }
+                }
+                if let Some(basis) = report.verification_basis {
+                    verification_basis = Some(match verification_basis {
+                        Some(existing) => existing.max(basis),
+                        None => basis,
+                    });
+                }
+                converter_chain = report.converter_chain;
+                if let Some(sanitized) = report.sanitized_bytes {
+                    file.set_len(0)?;
+                    file.write_all_at(0, &sanitized)?;
+                    file.sync_all()?;
+                    digests = verify_opened_data(file.as_ref())?.0;
+                }
+            }
             let mime = detected.map(|d| d.mime);
             let now = engine.inner.clock.now();
             let verified = JobVerifiedData {
@@ -2679,6 +3413,8 @@ impl Engine {
                         detected_mime: mime.clone(),
                         verified_at: now,
                         mtime_ms: None,
+                        verification_basis,
+                        converter_chain: converter_chain.clone(),
                     });
                     Ok(())
                 },
@@ -3054,5 +3790,132 @@ mod opened_verification_tests {
         };
         assert!(verify_opened_data(&changing).is_err());
         assert_eq!(before.mtime_ms, changing.metadata().unwrap().mtime_ms);
+    }
+
+    #[tokio::test]
+    async fn execute_commit_round_indexes_policy_errors_by_batch_position_for_duplicate_ranges() {
+        struct DenyEveryCommitFactory;
+        impl crate::ports::JobTransportFactory for DenyEveryCommitFactory {
+            fn for_job(
+                &self,
+                _spec: &JobSpec,
+            ) -> Result<Option<Arc<dyn HttpTransport>>, ErrorEnvelope> {
+                Ok(None)
+            }
+            fn validate_commit(
+                &self,
+                _spec: &JobSpec,
+                _txn: &dyn zeus_journal::ReadTxn,
+                _range: ByteRange,
+            ) -> Result<(), ErrorEnvelope> {
+                Err(ErrorEnvelope::from_code(
+                    codes::POLICY_APPROVAL_DENIED,
+                    "budget cap reached",
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let journal = Journal::open(
+            &dir.path().join("journal.redb"),
+            &zeus_journal::JournalOptions::default(),
+            Arc::new(SystemClock::new()),
+        )
+        .unwrap();
+        let mut cfg = EngineConfig::new(
+            vec![downloads.clone()],
+            downloads.clone(),
+            dir.path().to_path_buf(),
+        );
+        cfg.http.proxy = zeus_http::ProxyConfig::None;
+        let engine = EngineBuilder::new(cfg)
+            .journal(journal)
+            .job_transports(Arc::new(DenyEveryCommitFactory))
+            .build()
+            .await
+            .unwrap();
+
+        let enqueued = engine
+            .enqueue_inner(
+                EnqueueRequest {
+                    spec: JobSpec::new(
+                        HttpUrl::parse("https://example.test/file.bin").unwrap(),
+                        Source::new(SourceKind::Cli),
+                    ),
+                    caller: Caller {
+                        client_id: "commit-idx-test".into(),
+                        kind: ActorKind::Cli,
+                    },
+                },
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        let id = enqueued.job.id;
+        // Move job Queued -> Probing -> Downloading.
+        engine
+            .transition(
+                id,
+                "S03",
+                TransitionActor::Engine,
+                StateCause::Scheduler,
+                vec![],
+                vec![],
+                |_| Ok(()),
+            )
+            .unwrap();
+        engine
+            .transition(
+                id,
+                "S10",
+                TransitionActor::Engine,
+                StateCause::ProbeOk,
+                vec![],
+                vec![],
+                |r| {
+                    r.internal.total_bytes = Some(64);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let epoch = engine.record(id).unwrap().internal.epoch;
+        let file_path = downloads.join("dup.zpart");
+        let file: Arc<dyn DataFile> = Arc::from(zeus_fs::RealFs.create_new(&file_path).unwrap());
+        file.write_all_at(0, &[1u8; 16]).unwrap();
+
+        // Build two IDENTICAL (job_id, 0, 16) commit units in the SAME commit round.
+        let unit = CommitUnit {
+            job_id: id,
+            range: ByteRange::new(0, 16).unwrap(),
+            epoch,
+            crc32c: None,
+        };
+        let (tx0, rx0) = oneshot::channel();
+        let (tx1, rx1) = oneshot::channel();
+        engine
+            .execute_commit_round(
+                vec![unit, unit],
+                vec![
+                    PendingCommit {
+                        file: file.clone(),
+                        waiter: tx0,
+                    },
+                    PendingCommit { file, waiter: tx1 },
+                ],
+            )
+            .await;
+
+        // BOTH waiters must receive EngineError::Rejected (policy error), NOT HttpError::Canceled!
+        for (i, rx) in [rx0, rx1].into_iter().enumerate() {
+            let err = rx.await.unwrap().expect_err("unit must be policy-rejected");
+            assert!(
+                matches!(err, EngineError::Rejected(ref e) if e.code.as_str() == codes::POLICY_APPROVAL_DENIED),
+                "waiter {i} must receive Rejected(policy.approval_denied), got {err:?}"
+            );
+        }
+        engine.shutdown().await.unwrap();
     }
 }

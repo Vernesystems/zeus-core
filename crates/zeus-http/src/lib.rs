@@ -23,7 +23,7 @@ pub mod reqwest_transport;
 pub mod transport;
 
 pub use classify::{Classification, ResponseEvidence, classify_response, classify_transport};
-pub use client::{ClientConfig, ProxyConfig, UserAgentPolicy};
+pub use client::{ClientConfig, ClientIdentity, ProxyConfig, TlsConfig, UserAgentPolicy};
 pub use error::{HttpError, HttpResult};
 pub use fetch::{
     HttpSegmentFetcher, SegmentEnd, SegmentFetcher, SegmentOutcome, SegmentRequest, Sink,

@@ -7,6 +7,7 @@ use crate::{
 };
 use redb::{Durability, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Serialize, de::DeserializeOwned};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use zeus_control::RangeSet;
 use zeus_types::*;
@@ -150,6 +151,17 @@ enum Access {
 struct Txn {
     access: Access,
 }
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < 0x7f {
+            bytes.push(last + 1);
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
+}
+
 impl Txn {
     fn get<T: DeserializeOwned>(&self, name: &'static str, key: &str) -> JournalResult<Option<T>> {
         let bytes = match &self.access {
@@ -196,6 +208,151 @@ impl Txn {
             .map(|(k, v)| Ok((k, decode(&v)?)))
             .collect()
     }
+    fn rows_in_range<T: DeserializeOwned>(
+        &self,
+        name: &'static str,
+        start: Bound<&str>,
+        end: Bound<&str>,
+        limit: Option<usize>,
+    ) -> JournalResult<Vec<(String, T)>> {
+        let cap = limit.unwrap_or(usize::MAX);
+        let bytes: Vec<(String, Vec<u8>)> = match &self.access {
+            Access::Read(t) => t
+                .open_table(table(name))
+                .map_err(storage)?
+                .range::<&str>((start, end))
+                .map_err(storage)?
+                .take(cap)
+                .map(|v| {
+                    v.map(|(k, v)| (k.value().to_owned(), v.value().to_vec()))
+                        .map_err(storage)
+                })
+                .collect::<JournalResult<_>>()?,
+            Access::Write(t) => t
+                .open_table(table(name))
+                .map_err(storage)?
+                .range::<&str>((start, end))
+                .map_err(storage)?
+                .take(cap)
+                .map(|v| {
+                    v.map(|(k, v)| (k.value().to_owned(), v.value().to_vec()))
+                        .map_err(storage)
+                })
+                .collect::<JournalResult<_>>()?,
+        };
+        bytes
+            .into_iter()
+            .map(|(k, v)| Ok((k, decode(&v)?)))
+            .collect()
+    }
+    fn rows_with_prefix<T: DeserializeOwned>(
+        &self,
+        name: &'static str,
+        prefix: &str,
+    ) -> JournalResult<Vec<(String, T)>> {
+        let upper = prefix_upper_bound(prefix);
+        let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        self.rows_in_range(name, Bound::Included(prefix), end, None)
+    }
+    fn tail_rows_with_prefix<T: DeserializeOwned>(
+        &self,
+        name: &'static str,
+        prefix: &str,
+        limit: usize,
+    ) -> JournalResult<Vec<(String, T)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let upper = prefix_upper_bound(prefix);
+        let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut bytes: Vec<(String, Vec<u8>)> = match &self.access {
+            Access::Read(t) => t
+                .open_table(table(name))
+                .map_err(storage)?
+                .range::<&str>((Bound::Included(prefix), end))
+                .map_err(storage)?
+                .rev()
+                .take(limit)
+                .map(|v| {
+                    v.map(|(k, v)| (k.value().to_owned(), v.value().to_vec()))
+                        .map_err(storage)
+                })
+                .collect::<JournalResult<_>>()?,
+            Access::Write(t) => t
+                .open_table(table(name))
+                .map_err(storage)?
+                .range::<&str>((Bound::Included(prefix), end))
+                .map_err(storage)?
+                .rev()
+                .take(limit)
+                .map(|v| {
+                    v.map(|(k, v)| (k.value().to_owned(), v.value().to_vec()))
+                        .map_err(storage)
+                })
+                .collect::<JournalResult<_>>()?,
+        };
+        bytes.reverse();
+        bytes
+            .into_iter()
+            .map(|(k, v)| Ok((k, decode(&v)?)))
+            .collect()
+    }
+    fn keys_in_range(
+        &self,
+        name: &'static str,
+        start: Bound<&str>,
+        end: Bound<&str>,
+    ) -> JournalResult<Vec<String>> {
+        match &self.access {
+            Access::Read(t) => t
+                .open_table(table(name))
+                .map_err(storage)?
+                .range::<&str>((start, end))
+                .map_err(storage)?
+                .map(|v| v.map(|(k, _)| k.value().to_owned()).map_err(storage))
+                .collect(),
+            Access::Write(t) => t
+                .open_table(table(name))
+                .map_err(storage)?
+                .range::<&str>((start, end))
+                .map_err(storage)?
+                .map(|v| v.map(|(k, _)| k.value().to_owned()).map_err(storage))
+                .collect(),
+        }
+    }
+    fn keys_with_prefix(&self, name: &'static str, prefix: &str) -> JournalResult<Vec<String>> {
+        let upper = prefix_upper_bound(prefix);
+        let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        self.keys_in_range(name, Bound::Included(prefix), end)
+    }
+    fn last_key_with_prefix(
+        &self,
+        name: &'static str,
+        prefix: &str,
+    ) -> JournalResult<Option<String>> {
+        let upper = prefix_upper_bound(prefix);
+        let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        match &self.access {
+            Access::Read(t) => t
+                .open_table(table(name))
+                .map_err(storage)?
+                .range::<&str>((Bound::Included(prefix), end))
+                .map_err(storage)?
+                .next_back()
+                .transpose()
+                .map_err(storage)
+                .map(|entry| entry.map(|(k, _)| k.value().to_owned())),
+            Access::Write(t) => t
+                .open_table(table(name))
+                .map_err(storage)?
+                .range::<&str>((Bound::Included(prefix), end))
+                .map_err(storage)?
+                .next_back()
+                .transpose()
+                .map_err(storage)
+                .map(|entry| entry.map(|(k, _)| k.value().to_owned())),
+        }
+    }
     fn put<T: Serialize>(&mut self, name: &'static str, key: &str, value: &T) -> JournalResult<()> {
         let Access::Write(t) = &self.access else {
             return Err(JournalError::Invariant("write in read transaction"));
@@ -218,15 +375,14 @@ impl Txn {
         Ok(())
     }
     fn replace_ranges(&mut self, job: JobId, ranges: &RangeSet, epoch: u32) -> JournalResult<()> {
-        for (key, row) in self.rows::<RangeRow>("ranges")? {
-            if row.job_id == job {
-                self.delete("ranges", &key)?;
-            }
+        let prefix = format!("{job}/");
+        for key in self.keys_with_prefix("ranges", &prefix)? {
+            self.delete("ranges", &key)?;
         }
         for r in ranges.iter() {
             self.put(
                 "ranges",
-                &format!("{job}/{:020}", r.start),
+                &format!("{prefix}{:020}", r.start),
                 &RangeRow {
                     job_id: job,
                     start: r.start,
@@ -247,19 +403,49 @@ impl ReadTxn for Txn {
         self.get("jobs", &id.to_string())
     }
     fn jobs(&self, filter: &JobFilter) -> JournalResult<Vec<JobRecord>> {
-        Ok(self
-            .rows::<JobRecord>("jobs")?
-            .into_iter()
-            .map(|(_, r)| r)
-            .filter(|r| {
-                filter
+        let after_key = filter.after.map(|id| id.to_string());
+        let start = after_key
+            .as_deref()
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        let limit = filter.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let collect = |iter: redb::Range<'_, &str, &[u8]>| -> JournalResult<Vec<JobRecord>> {
+            let mut results = Vec::new();
+            for entry in iter {
+                let (_, v) = entry.map_err(storage)?;
+                let rec: JobRecord = decode(v.value())?;
+                if filter
                     .states
                     .as_ref()
-                    .is_none_or(|s| s.contains(&r.job.state))
-                    && filter.after.is_none_or(|after| r.id() > after)
-            })
-            .take(filter.limit.unwrap_or(usize::MAX))
-            .collect())
+                    .is_none_or(|s| s.contains(&rec.job.state))
+                {
+                    results.push(rec);
+                    if results.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok(results)
+        };
+        let out = match &self.access {
+            Access::Read(t) => {
+                let tbl = t.open_table(table("jobs")).map_err(storage)?;
+                let iter = tbl
+                    .range::<&str>((start, Bound::Unbounded))
+                    .map_err(storage)?;
+                collect(iter)?
+            }
+            Access::Write(t) => {
+                let tbl = t.open_table(table("jobs")).map_err(storage)?;
+                let iter = tbl
+                    .range::<&str>((start, Bound::Unbounded))
+                    .map_err(storage)?;
+                collect(iter)?
+            }
+        };
+        Ok(out)
     }
     fn ranges(&self, job: JobId) -> JournalResult<RangeSet> {
         Ok(RangeSet::from_ranges(
@@ -270,43 +456,63 @@ impl ReadTxn for Txn {
         ))
     }
     fn range_rows(&self, job: JobId) -> JournalResult<Vec<RangeRow>> {
+        let prefix = format!("{job}/");
         Ok(self
-            .rows::<RangeRow>("ranges")?
+            .rows_with_prefix::<RangeRow>("ranges", &prefix)?
             .into_iter()
             .map(|(_, r)| r)
-            .filter(|r| r.job_id == job)
             .collect())
     }
     fn tail_unit_crcs(&self, job: JobId, limit: usize) -> JournalResult<Vec<UnitCrcRow>> {
-        let mut rows = self.all_unit_crcs(job)?;
-        let remove = rows.len().saturating_sub(limit);
-        rows.drain(..remove);
-        Ok(rows)
-    }
-    fn all_unit_crcs(&self, job: JobId) -> JournalResult<Vec<UnitCrcRow>> {
+        let prefix = format!("{job}/");
         Ok(self
-            .rows::<UnitCrcRow>("unit_crc")?
+            .tail_rows_with_prefix::<UnitCrcRow>("unit_crc", &prefix, limit)?
             .into_iter()
             .map(|(_, r)| r)
-            .filter(|r| r.job_id == job)
+            .collect())
+    }
+    fn all_unit_crcs(&self, job: JobId) -> JournalResult<Vec<UnitCrcRow>> {
+        let prefix = format!("{job}/");
+        Ok(self
+            .rows_with_prefix::<UnitCrcRow>("unit_crc", &prefix)?
+            .into_iter()
+            .map(|(_, r)| r)
             .collect())
     }
     fn events_since(&self, after: Option<EventSeq>, limit: usize) -> JournalResult<Vec<Event>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let start_key = after.map(|a| format!("{:020}", a.get()));
+        let start = start_key
+            .as_deref()
+            .map_or(Bound::Unbounded, Bound::Excluded);
         Ok(self
-            .rows::<Event>("events")?
+            .rows_in_range::<Event>("events", start, Bound::Unbounded, Some(limit))?
             .into_iter()
             .map(|(_, r)| r)
-            .filter(|r| after.is_none_or(|a| r.seq.is_some_and(|s| s > a)))
-            .take(limit)
             .collect())
     }
     fn invalidations(&self, job: JobId) -> JournalResult<Vec<InvalidationRow>> {
-        Ok(self
-            .rows::<InvalidationRow>("invalidations")?
+        // Legacy rows used 20-digit decimal keys ("0".."9"), disjoint from "{job}/" ("job_...").
+        let mut rows: Vec<InvalidationRow> = self
+            .rows_in_range::<InvalidationRow>(
+                "invalidations",
+                Bound::Included("0"),
+                Bound::Excluded(":"),
+                None,
+            )?
             .into_iter()
             .map(|(_, r)| r)
             .filter(|r| r.job_id == job)
-            .collect())
+            .collect();
+        let prefix = format!("{job}/");
+        rows.extend(
+            self.rows_with_prefix::<InvalidationRow>("invalidations", &prefix)?
+                .into_iter()
+                .map(|(_, r)| r),
+        );
+        Ok(rows)
     }
     fn reservation(&self, key: &str) -> JournalResult<Option<ReservationRow>> {
         self.get("reservations", key)
@@ -380,16 +586,19 @@ impl WriteTxn for Txn {
         )
     }
     fn remove_unit_crcs(&mut self, job: JobId) -> JournalResult<()> {
-        for (key, row) in self.rows::<UnitCrcRow>("unit_crc")? {
-            if row.job_id == job {
-                self.delete("unit_crc", &key)?;
-            }
+        let prefix = format!("{job}/");
+        for key in self.keys_with_prefix("unit_crc", &prefix)? {
+            self.delete("unit_crc", &key)?;
         }
         Ok(())
     }
     fn put_invalidation(&mut self, row: &InvalidationRow) -> JournalResult<()> {
-        let index = self.rows::<InvalidationRow>("invalidations")?.len();
-        self.put("invalidations", &format!("{index:020}"), row)
+        let prefix = format!("{}/", row.job_id);
+        let next = self
+            .last_key_with_prefix("invalidations", &prefix)?
+            .and_then(|k| k.strip_prefix(&prefix)?.parse::<u64>().ok())
+            .map_or(0, |last| last.saturating_add(1));
+        self.put("invalidations", &format!("{prefix}{next:020}"), row)
     }
     fn put_reservation(&mut self, row: &ReservationRow) -> JournalResult<()> {
         if self
@@ -435,12 +644,15 @@ impl WriteTxn for Txn {
             .min(meta.audit_cursor)
             .min(meta.manifest_cursor)
             .min(meta.artifact_cursor.unwrap_or(u64::MAX));
-        let mut removed = 0;
-        for (key, event) in self.rows::<Event>("events")? {
-            if event.seq.is_some_and(|s| s.get() <= cap) {
-                self.delete("events", &key)?;
-                removed += 1;
-            }
+        let end_key = format!("{cap:020}");
+        let keys = self.keys_in_range(
+            "events",
+            Bound::Unbounded,
+            Bound::Included(end_key.as_str()),
+        )?;
+        let removed = keys.len() as u64;
+        for key in keys {
+            self.delete("events", &key)?;
         }
         Ok(removed)
     }
@@ -566,5 +778,138 @@ impl WriteTxn for Txn {
             Access::Write(t) => t.abort().map_err(storage),
             Access::Read(_) => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_range_scans_isolate_jobs_and_preserve_legacy_invalidations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            RedbStore::open(&dir.path().join("journal.redb"), &JournalOptions::default()).unwrap();
+        let ids = IdGenerator::new();
+        let job_a = ids.job_id();
+        let job_b = ids.job_id();
+        let spec_a = JobSpec::new(
+            HttpUrl::parse("https://example.org/a.bin").unwrap(),
+            Source::new(SourceKind::Cli),
+        );
+        let spec_b = JobSpec::new(
+            HttpUrl::parse("https://example.org/b.bin").unwrap(),
+            Source::new(SourceKind::Cli),
+        );
+        let make_internal = |dest: &str| JobInternal {
+            retry_no_progress_since: None,
+            retry_counts: std::collections::BTreeMap::new(),
+            last_state_seq: 0,
+            os_metadata: Vec::new(),
+            epoch: 1,
+            dest_path: dest.into(),
+            zpart_path: format!("{dest}.zpart"),
+            zpart_file_id: None,
+            total_bytes: None,
+            data_complete: false,
+            eof_size: None,
+            bound_validators: Validators::default(),
+            range_support: RangeSupport::Unknown,
+            resume_recheck: ResumeRecheck::None,
+            verify_result: None,
+            finalize: None,
+            url_secret_stored: false,
+        };
+        let rec_a = JobRecord::new(
+            Job::new(job_a, spec_a, JobState::Downloading, Timestamp::UNIX_EPOCH),
+            make_internal("/tmp/a.bin"),
+        );
+        let rec_b = JobRecord::new(
+            Job::new(job_b, spec_b, JobState::Downloading, Timestamp::UNIX_EPOCH),
+            make_internal("/tmp/b.bin"),
+        );
+        {
+            let mut txn = store.begin_write().unwrap();
+            txn.put_job(&rec_a).unwrap();
+            txn.put_job(&rec_b).unwrap();
+            txn.insert_range(job_a, ByteRange::new(0, 100).unwrap(), 1)
+                .unwrap();
+            txn.insert_range(job_a, ByteRange::new(200, 300).unwrap(), 1)
+                .unwrap();
+            txn.insert_range(job_b, ByteRange::new(0, 500).unwrap(), 1)
+                .unwrap();
+            for offset in [0u64, 100, 200, 300] {
+                txn.put_unit_crc(&UnitCrcRow {
+                    job_id: job_a,
+                    offset,
+                    length: 100,
+                    crc32c: offset as u32,
+                })
+                .unwrap();
+            }
+            txn.put_unit_crc(&UnitCrcRow {
+                job_id: job_b,
+                offset: 0,
+                length: 500,
+                crc32c: 999,
+            })
+            .unwrap();
+            txn.put_invalidation(&InvalidationRow {
+                job_id: job_a,
+                at: Timestamp::UNIX_EPOCH,
+                epoch: 1,
+                reason: InvalidationReason::ValidatorChanged,
+                dropped_bytes: 100,
+            })
+            .unwrap();
+            txn.put_invalidation(&InvalidationRow {
+                job_id: job_b,
+                at: Timestamp::UNIX_EPOCH,
+                epoch: 1,
+                reason: InvalidationReason::TailCheckFailed,
+                dropped_bytes: 500,
+            })
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        // Inject a legacy digit-keyed invalidation row to prove backward compatibility.
+        {
+            let mut txn = store.write().unwrap();
+            txn.put(
+                "invalidations",
+                "00000000000000000000",
+                &InvalidationRow {
+                    job_id: job_a,
+                    at: Timestamp::UNIX_EPOCH,
+                    epoch: 0,
+                    reason: InvalidationReason::ValidatorChanged,
+                    dropped_bytes: 42,
+                },
+            )
+            .unwrap();
+            Box::new(txn).commit().unwrap();
+        }
+
+        let r = store.begin_read().unwrap();
+        assert_eq!(r.ranges(job_a).unwrap().covered_bytes(), 200);
+        assert_eq!(r.ranges(job_b).unwrap().covered_bytes(), 500);
+        assert_eq!(r.all_unit_crcs(job_a).unwrap().len(), 4);
+        let tail = r.tail_unit_crcs(job_a, 2).unwrap();
+        assert_eq!(
+            tail.iter().map(|c| c.offset).collect::<Vec<_>>(),
+            vec![200, 300]
+        );
+        assert_eq!(r.all_unit_crcs(job_b).unwrap().len(), 1);
+        assert_eq!(r.invalidations(job_a).unwrap().len(), 2);
+        assert_eq!(r.invalidations(job_b).unwrap().len(), 1);
+        let paged = r
+            .jobs(&JobFilter {
+                after: Some(job_a),
+                limit: Some(1),
+                ..JobFilter::default()
+            })
+            .unwrap();
+        assert_eq!(paged.len(), 1);
+        assert_eq!(paged[0].id(), job_b);
     }
 }

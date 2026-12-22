@@ -12,7 +12,7 @@ publish.workspace = true
 [features]
 default = ["reqwest-transport"]
 # The production transport on reqwest + rustls. Off for embedders that bring their own HttpTransport.
-reqwest-transport = ["dep:reqwest", "dep:rustls"]
+reqwest-transport = ["dep:reqwest", "dep:rustls", "dep:zeroize"]
 
 [dependencies]
 zeus-types.workspace = true
@@ -32,6 +32,7 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 tokio-util = { workspace = true, features = ["rt"] }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "net", "test-util"] }

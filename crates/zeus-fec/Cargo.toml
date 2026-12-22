@@ -1,0 +1,21 @@
+[package]
+name = "zeus-fec"
+description = "Pure-Rust RFC 6330 RaptorQ forward error correction, AK1 MTU-1400 framing, and per-block BLAKE3 Merkle verification."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeus-types.workspace = true
+raptorq.workspace = true
+blake3.workspace = true
+crc32c.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

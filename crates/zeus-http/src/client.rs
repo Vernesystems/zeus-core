@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use zeus_types::SecretString;
 use zeus_types::policy::scheduling::{CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS};
 
 /// How Zeus identifies itself when no session user agent is in use.
@@ -43,6 +44,71 @@ pub enum ProxyConfig {
     Url(String),
 }
 
+/// Client mTLS identity (PEM certificate chain and PEM private key).
+///
+/// The private key is held in [`SecretString`] so `Debug` prints `[REDACTED]` and memory is
+/// zeroized on drop.
+#[derive(Debug, Clone)]
+pub struct ClientIdentity {
+    /// PEM-encoded X.509 certificate chain (leaf certificate first).
+    pub cert_pem: String,
+    /// PEM-encoded private key (PKCS#8, SEC1 EC, or PKCS#1 RSA).
+    pub key_pem: SecretString,
+}
+
+impl ClientIdentity {
+    /// Constructs a client mTLS identity from PEM certificate chain and PEM private key.
+    #[must_use]
+    pub fn from_pem(cert_pem: impl Into<String>, key_pem: impl Into<SecretString>) -> Self {
+        Self {
+            cert_pem: cert_pem.into(),
+            key_pem: key_pem.into(),
+        }
+    }
+}
+
+impl PartialEq for ClientIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        if self.cert_pem != other.cert_pem {
+            return false;
+        }
+        let a = self.key_pem.expose().as_bytes();
+        let b = other.key_pem.expose().as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+}
+
+impl Eq for ClientIdentity {}
+
+/// Enterprise TLS configuration for the rustls-backed HTTP transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsConfig {
+    /// Optional PEM bundle containing one or more custom root CA certificates.
+    pub custom_ca_bundle_pem: Option<String>,
+    /// Trust platform/system root certificates in addition to `custom_ca_bundle_pem` (default true).
+    /// Set to `false` with a custom CA bundle to trust *only* the enterprise PKI roots.
+    pub use_system_roots: bool,
+    /// Optional client certificate and private key for mutual TLS (mTLS).
+    pub client_identity: Option<ClientIdentity>,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            custom_ca_bundle_pem: None,
+            use_system_roots: true,
+            client_identity: None,
+        }
+    }
+}
+
 /// Settings of the production transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
@@ -60,6 +126,8 @@ pub struct ClientConfig {
     pub proxy: ProxyConfig,
     /// User-agent policy.
     pub user_agent: UserAgentPolicy,
+    /// Enterprise TLS configuration (custom root CA bundle and optional mTLS client identity).
+    pub tls: TlsConfig,
 }
 
 impl Default for ClientConfig {
@@ -72,6 +140,7 @@ impl Default for ClientConfig {
             http2: true,
             proxy: ProxyConfig::System,
             user_agent: UserAgentPolicy::Zeus,
+            tls: TlsConfig::default(),
         }
     }
 }

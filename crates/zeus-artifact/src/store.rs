@@ -1,10 +1,11 @@
 //! Durable content store. A serialized writer surrounds every multi-step operation.
 use crate::*;
-use redb::{ReadableDatabase, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Bound,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -31,7 +32,47 @@ struct ImportPolicy<'a> {
     exact_source: bool,
 }
 
-const SNAPSHOT: TableDefinition<&str, &[u8]> = TableDefinition::new("artifact_index");
+/// Legacy single-key JSON snapshot table; migrated automatically on open and removed.
+const LEGACY_SNAPSHOT: TableDefinition<&str, &[u8]> = TableDefinition::new("artifact_index");
+/// Per-store metadata row (`"meta"`).
+const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("artifact_meta");
+/// Content-addressed objects keyed by lowercase 64-char BLAKE3 hex digest.
+const OBJECTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("artifact_objects");
+/// Artifact records keyed by `ArtifactId` (ULID order = creation order).
+const ARTIFACTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("artifacts");
+/// Secondary index `"{blake3}/{artifact_id}" -> &[]` for O(k) digest-to-artifact queries.
+const ARTIFACTS_BY_DIGEST_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("artifacts_by_digest");
+/// Ingest idempotency keys keyed by caller key -> `ArtifactId` UTF-8 bytes.
+const INGEST_KEYS_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("artifact_ingest_keys");
+/// Import deduplication keyed by `"{source_store}/{source_id}"` -> `ArtifactId` UTF-8 bytes.
+const IMPORTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("artifact_imports");
+/// Verbatim imported source JSON keyed by local `ArtifactId`.
+const IMPORT_SOURCES_TABLE: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("artifact_import_sources");
+/// In-flight durable intents keyed by intent ULID.
+const INTENTS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("artifact_intents");
+/// Recorded materialization locations keyed by zero-padded sequence number.
+const LOCATIONS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("artifact_locations");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoreMeta {
+    format_version: u32,
+    store_id: StoreId,
+}
+
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < 0x7f {
+            bytes.push(last + 1);
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
+}
+
 /// Backend boundary: an atomic, durable index snapshot. Alternative backends must preserve atomicity.
 pub trait ArtifactIndex: Send + Sync {
     /// Read the latest committed snapshot; None for an empty index.
@@ -40,26 +81,656 @@ pub trait ArtifactIndex: Send + Sync {
     fn commit_snapshot(&self, bytes: &[u8]) -> Result<()>;
 }
 struct RedbIndex(redb::Database);
-impl ArtifactIndex for RedbIndex {
-    fn read_snapshot(&self) -> Result<Option<Vec<u8>>> {
-        let tx = self.0.begin_read().map_err(|_| ArtifactError::Index)?;
-        let table = tx.open_table(SNAPSHOT).map_err(|_| ArtifactError::Index)?;
-        Ok(table
-            .get("store")
-            .map_err(|_| ArtifactError::Index)?
-            .map(|v| v.value().to_vec()))
+impl RedbIndex {
+    fn open_or_migrate(db: redb::Database, default_store_id: StoreId) -> Result<Self> {
+        let mut tx = db.begin_write().map_err(|_| ArtifactError::Index)?;
+        tx.set_durability(redb::Durability::Immediate)
+            .map_err(|_| ArtifactError::Index)?;
+        {
+            let mut legacy = tx
+                .open_table(LEGACY_SNAPSHOT)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut meta_tbl = tx
+                .open_table(META_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut objects_tbl = tx
+                .open_table(OBJECTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut artifacts_tbl = tx
+                .open_table(ARTIFACTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut by_digest_tbl = tx
+                .open_table(ARTIFACTS_BY_DIGEST_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut keys_tbl = tx
+                .open_table(INGEST_KEYS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut imports_tbl = tx
+                .open_table(IMPORTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut import_sources_tbl = tx
+                .open_table(IMPORT_SOURCES_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut intents_tbl = tx
+                .open_table(INTENTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut locations_tbl = tx
+                .open_table(LOCATIONS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+
+            let has_meta = meta_tbl
+                .get("meta")
+                .map_err(|_| ArtifactError::Index)?
+                .is_some();
+            if !has_meta {
+                let legacy_bytes = legacy
+                    .get("store")
+                    .map_err(|_| ArtifactError::Index)?
+                    .map(|v| v.value().to_vec());
+                if let Some(raw) = legacy_bytes {
+                    let state: IndexState = serde_json::from_slice(&raw)?;
+                    let meta = StoreMeta {
+                        format_version: state.format_version,
+                        store_id: state.store_id,
+                    };
+                    meta_tbl
+                        .insert("meta", serde_json::to_vec(&meta)?.as_slice())
+                        .map_err(|_| ArtifactError::Index)?;
+                    for (digest, row) in &state.objects {
+                        objects_tbl
+                            .insert(digest.as_str(), serde_json::to_vec(row)?.as_slice())
+                            .map_err(|_| ArtifactError::Index)?;
+                    }
+                    for (id, artifact) in &state.artifacts {
+                        artifacts_tbl
+                            .insert(id.as_str(), serde_json::to_vec(artifact)?.as_slice())
+                            .map_err(|_| ArtifactError::Index)?;
+                        let idx_key = format!("{}/{}", artifact.blake3, id);
+                        by_digest_tbl
+                            .insert(idx_key.as_str(), &[][..])
+                            .map_err(|_| ArtifactError::Index)?;
+                    }
+                    for (k, id) in &state.ingest_keys {
+                        let s = id.to_string();
+                        keys_tbl
+                            .insert(k.as_str(), s.as_bytes())
+                            .map_err(|_| ArtifactError::Index)?;
+                    }
+                    for (k, id) in &state.imports {
+                        let s = id.to_string();
+                        imports_tbl
+                            .insert(k.as_str(), s.as_bytes())
+                            .map_err(|_| ArtifactError::Index)?;
+                    }
+                    for (k, v) in &state.import_sources {
+                        import_sources_tbl
+                            .insert(k.as_str(), serde_json::to_vec(v)?.as_slice())
+                            .map_err(|_| ArtifactError::Index)?;
+                    }
+                    for (k, intent) in &state.intents {
+                        intents_tbl
+                            .insert(k.as_str(), serde_json::to_vec(intent)?.as_slice())
+                            .map_err(|_| ArtifactError::Index)?;
+                    }
+                    for (i, loc) in state.locations.iter().enumerate() {
+                        let key = format!("{i:020}");
+                        locations_tbl
+                            .insert(key.as_str(), serde_json::to_vec(loc)?.as_slice())
+                            .map_err(|_| ArtifactError::Index)?;
+                    }
+                    legacy.remove("store").map_err(|_| ArtifactError::Index)?;
+                } else {
+                    let meta = StoreMeta {
+                        format_version: 1,
+                        store_id: default_store_id,
+                    };
+                    meta_tbl
+                        .insert("meta", serde_json::to_vec(&meta)?.as_slice())
+                        .map_err(|_| ArtifactError::Index)?;
+                }
+            }
+        }
+        tx.commit().map_err(|_| ArtifactError::Index)?;
+        Ok(Self(db))
     }
-    fn commit_snapshot(&self, bytes: &[u8]) -> Result<()> {
+
+    fn read_meta(&self) -> Result<StoreMeta> {
+        let tx = self.0.begin_read().map_err(|_| ArtifactError::Index)?;
+        let tbl = tx
+            .open_table(META_TABLE)
+            .map_err(|_| ArtifactError::Index)?;
+        let raw = tbl
+            .get("meta")
+            .map_err(|_| ArtifactError::Index)?
+            .ok_or(ArtifactError::StoreCorrupt)?;
+        Ok(serde_json::from_slice(raw.value())?)
+    }
+
+    fn compose_artifact(
+        mut artifact: Artifact,
+        objects_tbl: &impl ReadableTable<&'static str, &'static [u8]>,
+    ) -> Result<Artifact> {
+        let digest = artifact.blake3.to_string();
+        if let Some(raw_obj) = objects_tbl
+            .get(digest.as_str())
+            .map_err(|_| ArtifactError::Index)?
+        {
+            let object: ObjectRow = serde_json::from_slice(raw_obj.value())?;
+            artifact.object.state = object.state;
+            artifact.verification.state = object.verification;
+            artifact.verification.checked_at = object.checked_at;
+        }
+        Ok(artifact)
+    }
+
+    fn get_artifact(&self, id: ArtifactId) -> Result<Artifact> {
+        let tx = self.0.begin_read().map_err(|_| ArtifactError::Index)?;
+        let artifacts_tbl = tx
+            .open_table(ARTIFACTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?;
+        let objects_tbl = tx
+            .open_table(OBJECTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?;
+        let key = id.to_string();
+        let raw = artifacts_tbl
+            .get(key.as_str())
+            .map_err(|_| ArtifactError::Index)?
+            .ok_or(ArtifactError::NotFound)?;
+        let artifact: Artifact = serde_json::from_slice(raw.value())?;
+        Self::compose_artifact(artifact, &objects_tbl)
+    }
+
+    fn list_artifacts(&self, filter: &ArtifactFilter) -> Result<Vec<Artifact>> {
+        let tx = self.0.begin_read().map_err(|_| ArtifactError::Index)?;
+        let artifacts_tbl = tx
+            .open_table(ARTIFACTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?;
+        let objects_tbl = tx
+            .open_table(OBJECTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?;
+        let bound = filter.bound();
+        let mut out = Vec::new();
+        if let Some(digest) = filter.blake3 {
+            let by_digest_tbl = tx
+                .open_table(ARTIFACTS_BY_DIGEST_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let prefix = format!("{digest}/");
+            let upper = prefix_upper_bound(&prefix);
+            let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+            for entry in by_digest_tbl
+                .range::<&str>((Bound::Included(prefix.as_str()), end))
+                .map_err(|_| ArtifactError::Index)?
+            {
+                let (k, _) = entry.map_err(|_| ArtifactError::Index)?;
+                let Some(id_str) = k.value().strip_prefix(&prefix) else {
+                    continue;
+                };
+                let Some(raw) = artifacts_tbl
+                    .get(id_str)
+                    .map_err(|_| ArtifactError::Index)?
+                else {
+                    continue;
+                };
+                let artifact: Artifact = serde_json::from_slice(raw.value())?;
+                if filter.matches(&artifact) {
+                    out.push(Self::compose_artifact(artifact, &objects_tbl)?);
+                    if out.len() >= bound {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for entry in artifacts_tbl.iter().map_err(|_| ArtifactError::Index)? {
+                let (_, v) = entry.map_err(|_| ArtifactError::Index)?;
+                let artifact: Artifact = serde_json::from_slice(v.value())?;
+                if filter.matches(&artifact) {
+                    out.push(Self::compose_artifact(artifact, &objects_tbl)?);
+                    if out.len() >= bound {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn list_newest_artifacts(
+        &self,
+        filter: &ArtifactFilter,
+        mut keep: impl FnMut(&Artifact) -> bool,
+    ) -> Result<Vec<Artifact>> {
+        let tx = self.0.begin_read().map_err(|_| ArtifactError::Index)?;
+        let artifacts_tbl = tx
+            .open_table(ARTIFACTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?;
+        let objects_tbl = tx
+            .open_table(OBJECTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?;
+        let bound = filter.bound();
+        let mut kept = Vec::new();
+        for entry in artifacts_tbl
+            .iter()
+            .map_err(|_| ArtifactError::Index)?
+            .rev()
+        {
+            if kept.len() >= bound {
+                break;
+            }
+            let (_, v) = entry.map_err(|_| ArtifactError::Index)?;
+            let artifact: Artifact = serde_json::from_slice(v.value())?;
+            if !filter.matches(&artifact) {
+                continue;
+            }
+            let composed = Self::compose_artifact(artifact, &objects_tbl)?;
+            if keep(&composed) {
+                kept.push(composed);
+            }
+        }
+        Ok(kept)
+    }
+
+    fn update_artifact_in_place(
+        &self,
+        id: ArtifactId,
+        f: impl FnOnce(&mut Artifact) -> Result<()>,
+    ) -> Result<Artifact> {
+        let mut tx = self.0.begin_write().map_err(|_| ArtifactError::Index)?;
+        tx.set_durability(redb::Durability::Immediate)
+            .map_err(|_| ArtifactError::Index)?;
+        let updated = {
+            let mut artifacts_tbl = tx
+                .open_table(ARTIFACTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let objects_tbl = tx
+                .open_table(OBJECTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let key = id.to_string();
+            let raw = artifacts_tbl
+                .get(key.as_str())
+                .map_err(|_| ArtifactError::Index)?
+                .ok_or(ArtifactError::NotFound)?
+                .value()
+                .to_vec();
+            let mut artifact: Artifact = serde_json::from_slice(&raw)?;
+            f(&mut artifact)?;
+            artifacts_tbl
+                .insert(key.as_str(), serde_json::to_vec(&artifact)?.as_slice())
+                .map_err(|_| ArtifactError::Index)?;
+            Self::compose_artifact(artifact, &objects_tbl)?
+        };
+        tx.commit().map_err(|_| ArtifactError::Index)?;
+        Ok(updated)
+    }
+
+    fn delete_artifact_tombstone(
+        &self,
+        id: ArtifactId,
+        now: Timestamp,
+    ) -> Result<Option<Artifact>> {
+        let mut tx = self.0.begin_write().map_err(|_| ArtifactError::Index)?;
+        tx.set_durability(redb::Durability::Immediate)
+            .map_err(|_| ArtifactError::Index)?;
+        let deleted = {
+            let mut artifacts_tbl = tx
+                .open_table(ARTIFACTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let by_digest_tbl = tx
+                .open_table(ARTIFACTS_BY_DIGEST_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut objects_tbl = tx
+                .open_table(OBJECTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let key = id.to_string();
+            let raw = artifacts_tbl
+                .get(key.as_str())
+                .map_err(|_| ArtifactError::Index)?
+                .ok_or(ArtifactError::NotFound)?
+                .value()
+                .to_vec();
+            let mut artifact: Artifact = serde_json::from_slice(&raw)?;
+            if artifact.state == ArtifactState::Deleted {
+                None
+            } else {
+                artifact.state = ArtifactState::Deleted;
+                artifact.deleted_at = Some(now);
+                artifacts_tbl
+                    .insert(key.as_str(), serde_json::to_vec(&artifact)?.as_slice())
+                    .map_err(|_| ArtifactError::Index)?;
+                let digest = artifact.blake3.to_string();
+                let prefix = format!("{digest}/");
+                let upper = prefix_upper_bound(&prefix);
+                let end = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                let mut any_active = false;
+                for entry in by_digest_tbl
+                    .range::<&str>((Bound::Included(prefix.as_str()), end))
+                    .map_err(|_| ArtifactError::Index)?
+                {
+                    let (k, _) = entry.map_err(|_| ArtifactError::Index)?;
+                    let Some(other_id) = k.value().strip_prefix(&prefix) else {
+                        continue;
+                    };
+                    if let Some(other_raw) = artifacts_tbl
+                        .get(other_id)
+                        .map_err(|_| ArtifactError::Index)?
+                    {
+                        let other: Artifact = serde_json::from_slice(other_raw.value())?;
+                        if other.state == ArtifactState::Active {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                }
+                if !any_active {
+                    let obj_raw = objects_tbl
+                        .get(digest.as_str())
+                        .map_err(|_| ArtifactError::Index)?
+                        .map(|v| v.value().to_vec());
+                    if let Some(obj_raw) = obj_raw {
+                        let mut obj: ObjectRow = serde_json::from_slice(&obj_raw)?;
+                        obj.unreferenced_since = Some(now);
+                        objects_tbl
+                            .insert(digest.as_str(), serde_json::to_vec(&obj)?.as_slice())
+                            .map_err(|_| ArtifactError::Index)?;
+                    }
+                }
+                Some(artifact)
+            }
+        };
+        tx.commit().map_err(|_| ArtifactError::Index)?;
+        Ok(deleted)
+    }
+
+    fn put_registered(
+        &self,
+        record: &Artifact,
+        object_row: &ObjectRow,
+        ingest_key: Option<&str>,
+        evidence: Option<&ImportEvidence>,
+        remove_intent: Option<&str>,
+    ) -> Result<Artifact> {
+        let mut tx = self.0.begin_write().map_err(|_| ArtifactError::Index)?;
+        tx.set_durability(redb::Durability::Immediate)
+            .map_err(|_| ArtifactError::Index)?;
+        let composed = {
+            let mut objects_tbl = tx
+                .open_table(OBJECTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut artifacts_tbl = tx
+                .open_table(ARTIFACTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut by_digest_tbl = tx
+                .open_table(ARTIFACTS_BY_DIGEST_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut keys_tbl = tx
+                .open_table(INGEST_KEYS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut imports_tbl = tx
+                .open_table(IMPORTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut import_sources_tbl = tx
+                .open_table(IMPORT_SOURCES_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut intents_tbl = tx
+                .open_table(INTENTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+
+            let digest = record.blake3.to_string();
+            let id_str = record.id.to_string();
+            objects_tbl
+                .insert(digest.as_str(), serde_json::to_vec(object_row)?.as_slice())
+                .map_err(|_| ArtifactError::Index)?;
+            artifacts_tbl
+                .insert(id_str.as_str(), serde_json::to_vec(record)?.as_slice())
+                .map_err(|_| ArtifactError::Index)?;
+            let idx_key = format!("{digest}/{id_str}");
+            by_digest_tbl
+                .insert(idx_key.as_str(), &[][..])
+                .map_err(|_| ArtifactError::Index)?;
+            if let Some(k) = ingest_key {
+                keys_tbl
+                    .insert(k, id_str.as_bytes())
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            if let Some(ev) = evidence {
+                let imp_key = format!("{}/{}", ev.source_store, ev.source_id);
+                imports_tbl
+                    .insert(imp_key.as_str(), id_str.as_bytes())
+                    .map_err(|_| ArtifactError::Index)?;
+                import_sources_tbl
+                    .insert(id_str.as_str(), serde_json::to_vec(&ev.record)?.as_slice())
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            if let Some(intent_id) = remove_intent {
+                intents_tbl
+                    .remove(intent_id)
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            let mut out = record.clone();
+            out.object.state = object_row.state;
+            out.verification.state = object_row.verification;
+            out.verification.checked_at = object_row.checked_at;
+            out
+        };
+        tx.commit().map_err(|_| ArtifactError::Index)?;
+        Ok(composed)
+    }
+
+    fn read_state(&self) -> Result<Option<IndexState>> {
+        let tx = self.0.begin_read().map_err(|_| ArtifactError::Index)?;
+        let meta_tbl = tx
+            .open_table(META_TABLE)
+            .map_err(|_| ArtifactError::Index)?;
+        let Some(meta_raw) = meta_tbl.get("meta").map_err(|_| ArtifactError::Index)? else {
+            return Ok(None);
+        };
+        let meta: StoreMeta = serde_json::from_slice(meta_raw.value())?;
+        let mut state = IndexState {
+            format_version: meta.format_version,
+            store_id: meta.store_id,
+            objects: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+            ingest_keys: BTreeMap::new(),
+            imports: BTreeMap::new(),
+            import_sources: BTreeMap::new(),
+            intents: BTreeMap::new(),
+            locations: Vec::new(),
+        };
+        for entry in tx
+            .open_table(OBJECTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?
+            .iter()
+            .map_err(|_| ArtifactError::Index)?
+        {
+            let (k, v) = entry.map_err(|_| ArtifactError::Index)?;
+            state
+                .objects
+                .insert(k.value().to_owned(), serde_json::from_slice(v.value())?);
+        }
+        for entry in tx
+            .open_table(ARTIFACTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?
+            .iter()
+            .map_err(|_| ArtifactError::Index)?
+        {
+            let (k, v) = entry.map_err(|_| ArtifactError::Index)?;
+            state
+                .artifacts
+                .insert(k.value().to_owned(), serde_json::from_slice(v.value())?);
+        }
+        for entry in tx
+            .open_table(INGEST_KEYS_TABLE)
+            .map_err(|_| ArtifactError::Index)?
+            .iter()
+            .map_err(|_| ArtifactError::Index)?
+        {
+            let (k, v) = entry.map_err(|_| ArtifactError::Index)?;
+            let id_str = std::str::from_utf8(v.value()).map_err(|_| ArtifactError::StoreCorrupt)?;
+            let id: ArtifactId = id_str.parse().map_err(|_| ArtifactError::StoreCorrupt)?;
+            state.ingest_keys.insert(k.value().to_owned(), id);
+        }
+        for entry in tx
+            .open_table(IMPORTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?
+            .iter()
+            .map_err(|_| ArtifactError::Index)?
+        {
+            let (k, v) = entry.map_err(|_| ArtifactError::Index)?;
+            let id_str = std::str::from_utf8(v.value()).map_err(|_| ArtifactError::StoreCorrupt)?;
+            let id: ArtifactId = id_str.parse().map_err(|_| ArtifactError::StoreCorrupt)?;
+            state.imports.insert(k.value().to_owned(), id);
+        }
+        for entry in tx
+            .open_table(IMPORT_SOURCES_TABLE)
+            .map_err(|_| ArtifactError::Index)?
+            .iter()
+            .map_err(|_| ArtifactError::Index)?
+        {
+            let (k, v) = entry.map_err(|_| ArtifactError::Index)?;
+            state
+                .import_sources
+                .insert(k.value().to_owned(), serde_json::from_slice(v.value())?);
+        }
+        for entry in tx
+            .open_table(INTENTS_TABLE)
+            .map_err(|_| ArtifactError::Index)?
+            .iter()
+            .map_err(|_| ArtifactError::Index)?
+        {
+            let (k, v) = entry.map_err(|_| ArtifactError::Index)?;
+            state
+                .intents
+                .insert(k.value().to_owned(), serde_json::from_slice(v.value())?);
+        }
+        for entry in tx
+            .open_table(LOCATIONS_TABLE)
+            .map_err(|_| ArtifactError::Index)?
+            .iter()
+            .map_err(|_| ArtifactError::Index)?
+        {
+            let (_, v) = entry.map_err(|_| ArtifactError::Index)?;
+            state.locations.push(serde_json::from_slice(v.value())?);
+        }
+        Ok(Some(state))
+    }
+
+    fn write_state(&self, state: &IndexState) -> Result<()> {
         let mut tx = self.0.begin_write().map_err(|_| ArtifactError::Index)?;
         tx.set_durability(redb::Durability::Immediate)
             .map_err(|_| ArtifactError::Index)?;
         {
-            tx.open_table(SNAPSHOT)
-                .map_err(|_| ArtifactError::Index)?
-                .insert("store", bytes)
+            let mut meta_tbl = tx
+                .open_table(META_TABLE)
                 .map_err(|_| ArtifactError::Index)?;
+            let mut objects_tbl = tx
+                .open_table(OBJECTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut artifacts_tbl = tx
+                .open_table(ARTIFACTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut by_digest_tbl = tx
+                .open_table(ARTIFACTS_BY_DIGEST_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut keys_tbl = tx
+                .open_table(INGEST_KEYS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut imports_tbl = tx
+                .open_table(IMPORTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut import_sources_tbl = tx
+                .open_table(IMPORT_SOURCES_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut intents_tbl = tx
+                .open_table(INTENTS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+            let mut locations_tbl = tx
+                .open_table(LOCATIONS_TABLE)
+                .map_err(|_| ArtifactError::Index)?;
+
+            fn clear_table(tbl: &mut redb::Table<'_, &str, &[u8]>) -> Result<()> {
+                let keys: Vec<String> = tbl
+                    .iter()
+                    .map_err(|_| ArtifactError::Index)?
+                    .map(|e| e.map(|(k, _)| k.value().to_owned()))
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|_| ArtifactError::Index)?;
+                for k in keys {
+                    tbl.remove(k.as_str()).map_err(|_| ArtifactError::Index)?;
+                }
+                Ok(())
+            }
+
+            let meta = StoreMeta {
+                format_version: state.format_version,
+                store_id: state.store_id,
+            };
+            meta_tbl
+                .insert("meta", serde_json::to_vec(&meta)?.as_slice())
+                .map_err(|_| ArtifactError::Index)?;
+
+            clear_table(&mut objects_tbl)?;
+            for (digest, row) in &state.objects {
+                objects_tbl
+                    .insert(digest.as_str(), serde_json::to_vec(row)?.as_slice())
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            clear_table(&mut artifacts_tbl)?;
+            clear_table(&mut by_digest_tbl)?;
+            for (id, artifact) in &state.artifacts {
+                artifacts_tbl
+                    .insert(id.as_str(), serde_json::to_vec(artifact)?.as_slice())
+                    .map_err(|_| ArtifactError::Index)?;
+                let idx_key = format!("{}/{}", artifact.blake3, id);
+                by_digest_tbl
+                    .insert(idx_key.as_str(), &[][..])
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            clear_table(&mut keys_tbl)?;
+            for (k, id) in &state.ingest_keys {
+                let s = id.to_string();
+                keys_tbl
+                    .insert(k.as_str(), s.as_bytes())
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            clear_table(&mut imports_tbl)?;
+            for (k, id) in &state.imports {
+                let s = id.to_string();
+                imports_tbl
+                    .insert(k.as_str(), s.as_bytes())
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            clear_table(&mut import_sources_tbl)?;
+            for (k, v) in &state.import_sources {
+                import_sources_tbl
+                    .insert(k.as_str(), serde_json::to_vec(v)?.as_slice())
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            clear_table(&mut intents_tbl)?;
+            for (k, intent) in &state.intents {
+                intents_tbl
+                    .insert(k.as_str(), serde_json::to_vec(intent)?.as_slice())
+                    .map_err(|_| ArtifactError::Index)?;
+            }
+            clear_table(&mut locations_tbl)?;
+            for (i, loc) in state.locations.iter().enumerate() {
+                let key = format!("{i:020}");
+                locations_tbl
+                    .insert(key.as_str(), serde_json::to_vec(loc)?.as_slice())
+                    .map_err(|_| ArtifactError::Index)?;
+            }
         }
         tx.commit().map_err(|_| ArtifactError::Index)
+    }
+}
+impl ArtifactIndex for RedbIndex {
+    fn read_snapshot(&self) -> Result<Option<Vec<u8>>> {
+        let Some(state) = self.read_state()? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::to_vec(&state)?))
+    }
+    fn commit_snapshot(&self, bytes: &[u8]) -> Result<()> {
+        let state: IndexState = serde_json::from_slice(bytes)?;
+        self.write_state(&state)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,19 +796,6 @@ struct IndexState {
     locations: Vec<Location>,
 }
 impl IndexState {
-    fn new(store_id: StoreId) -> Self {
-        Self {
-            format_version: 1,
-            store_id,
-            objects: BTreeMap::new(),
-            artifacts: BTreeMap::new(),
-            ingest_keys: BTreeMap::new(),
-            imports: BTreeMap::new(),
-            import_sources: BTreeMap::new(),
-            intents: BTreeMap::new(),
-            locations: vec![],
-        }
-    }
     fn present_bytes(&self) -> u64 {
         self.objects
             .values()
@@ -167,7 +825,7 @@ pub struct ArtifactStore {
     fs: Arc<dyn Filesystem>,
     clock: SharedClock,
     audit: Option<Arc<dyn AuditSink>>,
-    index: Arc<dyn ArtifactIndex>,
+    index: Arc<RedbIndex>,
     writer: Mutex<()>,
     _lock: std::fs::File,
 }
@@ -262,18 +920,10 @@ impl ArtifactStore {
             redb::DatabaseError::DatabaseAlreadyOpen => ArtifactError::StoreLocked,
             _ => ArtifactError::StoreCorrupt,
         })?;
-        {
-            let mut tx = db.begin_write().map_err(|_| ArtifactError::Index)?;
-            tx.set_durability(redb::Durability::Immediate)
-                .map_err(|_| ArtifactError::Index)?;
-            {
-                tx.open_table(SNAPSHOT).map_err(|_| ArtifactError::Index)?;
-            }
-            tx.commit().map_err(|_| ArtifactError::Index)?;
-        }
-        let index = Arc::new(RedbIndex(db));
-        if index.read_snapshot()?.is_none() {
-            index.commit_snapshot(&serde_json::to_vec(&IndexState::new(id))?)?;
+        let index = Arc::new(RedbIndex::open_or_migrate(db, id)?);
+        let meta = index.read_meta()?;
+        if meta.store_id != id || meta.format_version != 1 {
+            return Err(ArtifactError::StoreCorrupt);
         }
         let store = Self {
             root,
@@ -286,16 +936,12 @@ impl ArtifactStore {
             writer: Mutex::new(()),
             _lock: lock,
         };
-        let state = store.load()?;
-        if state.store_id != id || state.format_version != 1 {
-            return Err(ArtifactError::StoreCorrupt);
-        }
         store.recover()?;
         Ok(store)
     }
     /// Stable identity of this local store.
     pub fn store_id(&self) -> Result<StoreId> {
-        Ok(self.load()?.store_id)
+        Ok(self.index.read_meta()?.store_id)
     }
     /// Store root, for trusted owner maintenance only.
     pub fn root(&self) -> &Path {
@@ -311,16 +957,10 @@ impl ArtifactStore {
             .join(text)
     }
     fn load(&self) -> Result<IndexState> {
-        serde_json::from_slice(
-            &self
-                .index
-                .read_snapshot()?
-                .ok_or(ArtifactError::StoreCorrupt)?,
-        )
-        .map_err(Into::into)
+        self.index.read_state()?.ok_or(ArtifactError::StoreCorrupt)
     }
     fn commit(&self, state: &IndexState) -> Result<()> {
-        self.index.commit_snapshot(&serde_json::to_vec(state)?)
+        self.index.write_state(state)
     }
     fn guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
         self.writer.lock().map_err(|_| ArtifactError::Index)
@@ -483,6 +1123,17 @@ impl ArtifactStore {
         present: bool,
         evidence: Option<ImportEvidence>,
     ) -> Result<Artifact> {
+        self.register_with_intent(state, record, key, present, evidence, None)
+    }
+    fn register_with_intent(
+        &self,
+        state: &mut IndexState,
+        record: Artifact,
+        key: Option<String>,
+        present: bool,
+        evidence: Option<ImportEvidence>,
+        remove_intent: Option<&str>,
+    ) -> Result<Artifact> {
         let digest = record.blake3.to_string();
         let now = self.clock.now();
         if let Some(existing) = state.objects.get(&digest)
@@ -511,22 +1162,31 @@ impl ArtifactStore {
             row.verification = record.verification.state;
         }
         row.unreferenced_since = None;
-        if let Some(key) = key {
-            state.ingest_keys.insert(key, record.id);
+        let row_copy = row.clone();
+        if let Some(ref key) = key {
+            state.ingest_keys.insert(key.clone(), record.id);
         }
-        if let Some(evidence) = evidence {
+        if let Some(ref evidence) = evidence {
             state.imports.insert(
                 format!("{}/{}", evidence.source_store, evidence.source_id),
                 record.id,
             );
             state
                 .import_sources
-                .insert(record.id.to_string(), evidence.record);
+                .insert(record.id.to_string(), evidence.record.clone());
+        }
+        if let Some(intent_id) = remove_intent {
+            state.intents.remove(intent_id);
         }
         let id = record.id;
-        state.artifacts.insert(id.to_string(), record);
-        self.commit(state)?;
-        state.get(id)
+        state.artifacts.insert(id.to_string(), record.clone());
+        self.index.put_registered(
+            &record,
+            &row_copy,
+            key.as_deref(),
+            evidence.as_ref(),
+            remove_intent,
+        )
     }
     /// Copy a readable file into immutable storage; the input remains independent and untouched.
     pub fn ingest(
@@ -696,8 +1356,14 @@ impl ArtifactStore {
         }
         self.fs
             .sync_dir(target.parent().ok_or(ArtifactError::StoreCorrupt)?)?;
-        state.intents.remove(&intent_id);
-        self.register(&mut state, record, key.map(str::to_owned), true, evidence)
+        self.register_with_intent(
+            &mut state,
+            record,
+            key.map(str::to_owned),
+            true,
+            evidence,
+            Some(&intent_id),
+        )
     }
     /// Register verified or externally claimed identity without storing a second copy of the bytes.
     pub fn ingest_record_only(
@@ -718,38 +1384,20 @@ impl ArtifactStore {
     }
     /// Read a composed record; tombstones remain readable for lineage.
     pub fn get(&self, id: ArtifactId) -> Result<Artifact> {
-        self.load()?.get(id)
+        self.index.get_artifact(id)
     }
     /// List bounded records in stable identifier order.
     pub fn list(&self, filter: &ArtifactFilter) -> Result<Vec<Artifact>> {
-        let state = self.load()?;
-        state
-            .artifacts
-            .values()
-            .filter(|a| filter.matches(a))
-            .take(filter.bound())
-            .map(|a| state.get(a.id))
-            .collect()
+        self.index.list_artifacts(filter)
     }
     /// List bounded records newest first, keeping only those `keep` accepts. The bound counts kept records,
     /// so a caller-side filter (visibility, digest) never hides newer records behind older ones.
     pub fn list_newest_where(
         &self,
         filter: &ArtifactFilter,
-        mut keep: impl FnMut(&Artifact) -> bool,
+        keep: impl FnMut(&Artifact) -> bool,
     ) -> Result<Vec<Artifact>> {
-        let state = self.load()?;
-        let mut kept = Vec::new();
-        for a in state.artifacts.values().rev().filter(|a| filter.matches(a)) {
-            if kept.len() == filter.bound() {
-                break;
-            }
-            let artifact = state.get(a.id)?;
-            if keep(&artifact) {
-                kept.push(artifact);
-            }
-        }
-        Ok(kept)
+        self.index.list_newest_artifacts(filter, keep)
     }
     /// Portable export with monotonic privacy reductions.
     pub fn export(&self, id: ArtifactId, privacy: &Privacy) -> Result<Artifact> {
@@ -1034,8 +1682,7 @@ impl ArtifactStore {
     /// Tombstone provenance without deleting any user's file or materialization.
     pub fn delete(&self, id: ArtifactId) -> Result<()> {
         let _guard = self.guard()?;
-        let mut state = self.load()?;
-        let mut artifact = state.get(id)?;
+        let artifact = self.index.get_artifact(id)?;
         if artifact.state == ArtifactState::Deleted {
             return Ok(());
         }
@@ -1045,18 +1692,8 @@ impl ArtifactStore {
             serde_json::json!({"blake3":artifact.blake3,"reason":"user_request"}),
             true,
         )?;
-        artifact.state = ArtifactState::Deleted;
-        artifact.deleted_at = Some(self.clock.now());
-        state.artifacts.insert(id.to_string(), artifact.clone());
-        if !state
-            .artifacts
-            .values()
-            .any(|a| a.state == ArtifactState::Active && a.blake3 == artifact.blake3)
-            && let Some(object) = state.objects.get_mut(&artifact.blake3.to_string())
-        {
-            object.unreferenced_since = Some(self.clock.now());
-        }
-        self.commit(&state)
+        let _ = self.index.delete_artifact_tombstone(id, self.clock.now())?;
+        Ok(())
     }
     /// Change retention; fixed content identity and provenance stay unchanged.
     pub fn set_retention(
@@ -1066,15 +1703,11 @@ impl ArtifactStore {
         until: Option<Timestamp>,
     ) -> Result<()> {
         let _guard = self.guard()?;
-        let mut state = self.load()?;
-        let artifact = state
-            .artifacts
-            .get_mut(&id.to_string())
-            .ok_or(ArtifactError::NotFound)?;
-        artifact.retention = retention;
-        artifact.retain_until = until;
-        let copy = artifact.clone();
-        self.commit(&state)?;
+        let copy = self.index.update_artifact_in_place(id, |artifact| {
+            artifact.retention = retention;
+            artifact.retain_until = until;
+            Ok(())
+        })?;
         self.audit(
             "artifact.updated",
             Some(&copy),
@@ -1089,15 +1722,10 @@ impl ArtifactStore {
         license: zeus_verify::provenance::LicenseInfo,
     ) -> Result<()> {
         let _guard = self.guard()?;
-        let mut state = self.load()?;
-        let artifact = state
-            .artifacts
-            .get_mut(&id.to_string())
-            .ok_or(ArtifactError::NotFound)?;
-        artifact.license = license;
-        artifact.validate()?;
-        let copy = artifact.clone();
-        self.commit(&state)?;
+        let copy = self.index.update_artifact_in_place(id, |artifact| {
+            artifact.license = license;
+            artifact.validate()
+        })?;
         self.audit(
             "artifact.updated",
             Some(&copy),
@@ -1366,8 +1994,14 @@ impl ArtifactStore {
         self.fs.rename_noreplace(&tmp, &target)?;
         self.fs
             .sync_dir(target.parent().ok_or(ArtifactError::StoreCorrupt)?)?;
-        state.intents.remove(&intent);
-        self.register(&mut state, artifact.clone(), None, true, None)?;
+        self.register_with_intent(
+            &mut state,
+            artifact.clone(),
+            None,
+            true,
+            None,
+            Some(&intent),
+        )?;
         self.audit(
             "artifact.object_repaired",
             Some(&artifact),
@@ -1468,15 +2102,27 @@ impl ArtifactStore {
                     if is_ours(&dest)? {
                         self.fs
                             .sync_dir(dest.parent().ok_or(ArtifactError::StoreCorrupt)?)?;
-                        state.intents.remove(&id);
-                        self.register(&mut state, *record, key, true, evidence)?;
+                        self.register_with_intent(
+                            &mut state,
+                            *record,
+                            key,
+                            true,
+                            evidence,
+                            Some(&id),
+                        )?;
                     } else if is_ours(&tmp)? && self.fs.metadata(&dest)?.is_none() {
                         self.make_dirs(dest.parent().ok_or(ArtifactError::StoreCorrupt)?)?;
                         self.fs.rename_noreplace(&tmp, &dest)?;
                         self.fs
                             .sync_dir(dest.parent().ok_or(ArtifactError::StoreCorrupt)?)?;
-                        state.intents.remove(&id);
-                        self.register(&mut state, *record, key, true, evidence)?;
+                        self.register_with_intent(
+                            &mut state,
+                            *record,
+                            key,
+                            true,
+                            evidence,
+                            Some(&id),
+                        )?;
                     } else {
                         state.intents.remove(&id);
                         self.commit(&state)?;
@@ -1617,4 +2263,95 @@ fn reduce_privacy(record: &mut Artifact, requested: &Privacy) -> Result<()> {
         session_origin_included: session,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod index_migration_tests {
+    use super::*;
+    use zeus_control::ManualClock;
+    use zeus_fs::RealFs;
+
+    #[test]
+    fn migrates_legacy_single_key_store_blob_to_per_record_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let source = dir.path().join("payload.bin");
+        std::fs::write(&source, b"legacy payload bytes").unwrap();
+
+        // Create a store, ingest an artifact, then downgrade index.redb to the legacy single-key layout.
+        let store = ArtifactStore::open(
+            &root,
+            StoreConfig {
+                min_free_bytes: 0,
+                ..StoreConfig::default()
+            },
+            Arc::new(RealFs),
+            Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH)),
+            None,
+        )
+        .unwrap();
+        let original = store
+            .ingest(
+                &source,
+                ArtifactDraft::local("zeus", "0.1.0", Some("payload.bin".into())),
+                Some("legacy-key"),
+            )
+            .unwrap();
+        let snapshot = store.index.read_snapshot().unwrap().unwrap();
+        drop(store);
+
+        // Rewrite index.redb with ONLY the legacy `artifact_index["store"]` blob.
+        let db_path = root.join("index.redb");
+        std::fs::remove_file(&db_path).unwrap();
+        {
+            let db = redb::Database::create(&db_path).unwrap();
+            let mut tx = db.begin_write().unwrap();
+            tx.set_durability(redb::Durability::Immediate).unwrap();
+            {
+                tx.open_table(LEGACY_SNAPSHOT)
+                    .unwrap()
+                    .insert("store", snapshot.as_slice())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Reopen: migration must populate per-record/per-digest tables and delete legacy `"store"`.
+        let migrated = ArtifactStore::open(
+            &root,
+            StoreConfig {
+                min_free_bytes: 0,
+                ..StoreConfig::default()
+            },
+            Arc::new(RealFs),
+            Arc::new(ManualClock::new(Timestamp::UNIX_EPOCH)),
+            None,
+        )
+        .unwrap();
+        let loaded = migrated.get(original.id).unwrap();
+        assert_eq!(loaded.digests(), original.digests());
+        assert_eq!(loaded.object.state, ObjectState::Present);
+        // Digest secondary index query works.
+        let by_digest = migrated
+            .list(&ArtifactFilter {
+                blake3: Some(original.blake3),
+                ..ArtifactFilter::default()
+            })
+            .unwrap();
+        assert_eq!(by_digest.len(), 1);
+        assert_eq!(by_digest[0].id, original.id);
+        // Idempotency key survived migration.
+        let dedup = migrated
+            .ingest(
+                &source,
+                ArtifactDraft::local("zeus", "0.1.0", Some("payload.bin".into())),
+                Some("legacy-key"),
+            )
+            .unwrap();
+        assert_eq!(dedup.id, original.id);
+        // Verify legacy `"store"` key is gone.
+        let tx = migrated.index.0.begin_read().unwrap();
+        let legacy_tbl = tx.open_table(LEGACY_SNAPSHOT).unwrap();
+        assert!(legacy_tbl.get("store").unwrap().is_none());
+    }
 }

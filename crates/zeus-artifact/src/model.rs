@@ -15,9 +15,9 @@ macro_rules! vocabulary {
 vocabulary!(ObjectState {Present=>"present",Absent=>"absent",Damaged=>"damaged"});
 vocabulary!(ArtifactState {Active=>"active",Deleted=>"deleted"});
 vocabulary!(VerificationState {Verified=>"verified",Unverified=>"unverified",Failed=>"failed"});
-vocabulary!(VerificationBasis {SelfComputed=>"self",Origin=>"origin",Expected=>"expected"});
 vocabulary!(Retention {Keep=>"keep",Evictable=>"evictable"});
 vocabulary!(MaterializeMode {Reflink=>"reflink",Hardlink=>"hardlink",Copy=>"copy"});
+pub use zeus_types::VerificationBasis;
 
 /// An object's identity and current availability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
