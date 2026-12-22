@@ -2,8 +2,8 @@
 //! controls, host/topic allowlists, Shannon-entropy screening, daily byte-budget enforcement,
 //! and Ed25519 signature verification.
 
-use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
 
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,10 @@ use zeus_verify::dsse::{TrustedEd25519Key, key_id_for};
 use crate::{AirKissError, AirKissResult};
 
 const LOCK_SIGN_DOMAIN: &[u8] = b"airkiss-lock-v1\0";
+/// Hard upper bound on active replay-window entries tracked in memory.
+const MAX_REPLAY_ENTRIES: usize = 16_384;
+/// Retention window for daily budget ledger buckets (in milliseconds: 2 UTC days).
+const LEDGER_RETENTION_MS: i64 = 2 * 86_400_000;
 
 /// Serialization format used for an outbound [`SignedFetchIntent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,14 +75,22 @@ impl FetchIntent {
         }
     }
 
-    /// Decodes an intent from canonical `encoding` bytes.
+    /// Decodes an intent from canonical `encoding` bytes, rejecting any trailing bytes,
+    /// non-canonical CBOR/JCS encoding, whitespace padding, or escape smuggling.
     pub fn decode(encoding: IntentEncoding, bytes: &[u8]) -> AirKissResult<Self> {
-        match encoding {
+        let intent: Self = match encoding {
             IntentEncoding::Cbor => ciborium::from_reader(bytes)
-                .map_err(|_| AirKissError::Malformed("could not decode CBOR intent")),
+                .map_err(|_| AirKissError::Malformed("could not decode CBOR intent"))?,
             IntentEncoding::Jcs => serde_json::from_slice(bytes)
-                .map_err(|_| AirKissError::Malformed("could not decode JCS intent")),
+                .map_err(|_| AirKissError::Malformed("could not decode JCS intent"))?,
+        };
+        let canonical = intent.encode(encoding)?;
+        if canonical != bytes {
+            return Err(AirKissError::Malformed(
+                "intent payload is not strictly canonical",
+            ));
         }
+        Ok(intent)
     }
 }
 
@@ -256,13 +268,27 @@ impl CovertBudgetLedger {
             .unwrap_or(0)
     }
 
-    /// Attempts to charge `bytes` against `daily_limit` on `now`'s UTC day.
+    /// Number of UTC day buckets currently retained in memory.
+    #[must_use]
+    pub fn tracked_days(&self) -> usize {
+        self.daily_bytes.len()
+    }
+
+    /// Attempts to charge `bytes` against `daily_limit` on `now`'s UTC day, pruning buckets older
+    /// than 2 days so the ledger stays bounded indefinitely.
     pub fn try_charge(
         &mut self,
         now: Timestamp,
         bytes: u64,
         daily_limit: u64,
     ) -> AirKissResult<u64> {
+        if let Ok(cutoff) =
+            Timestamp::from_unix_millis(now.unix_millis().saturating_sub(LEDGER_RETENTION_MS))
+        {
+            let cutoff_day = Self::day_key(cutoff);
+            self.daily_bytes
+                .retain(|day, _| day.as_str() >= cutoff_day.as_str());
+        }
         let day = Self::day_key(now);
         let used = self.daily_bytes.get(&day).copied().unwrap_or(0);
         let next = used
@@ -292,6 +318,10 @@ pub struct AdmittedIntent {
 pub struct AirKissLockGate {
     policy: AirKissLockPolicy,
     ledger: CovertBudgetLedger,
+    /// Active replay window mapping `intent_id -> expires_at_unix_ms`.
+    seen_intents: BTreeMap<String, i64>,
+    /// Expiry-ordered index `(expires_at_unix_ms, intent_id)` for fast pruning.
+    seen_expiry: BTreeSet<(i64, String)>,
 }
 
 impl AirKissLockGate {
@@ -301,6 +331,8 @@ impl AirKissLockGate {
         Self {
             policy,
             ledger: CovertBudgetLedger::new(),
+            seen_intents: BTreeMap::new(),
+            seen_expiry: BTreeSet::new(),
         }
     }
 
@@ -308,6 +340,24 @@ impl AirKissLockGate {
     #[must_use]
     pub fn used_today(&self, now: Timestamp) -> u64 {
         self.ledger.used_today(now)
+    }
+
+    /// Number of unexpired `intent_id` replay entries currently retained.
+    #[must_use]
+    pub fn tracked_replay_ids(&self) -> usize {
+        self.seen_intents.len()
+    }
+
+    fn prune_expired_replays(&mut self, now_ms: i64) {
+        while let Some((exp, id)) = self.seen_expiry.first().cloned() {
+            if exp >= now_ms {
+                break;
+            }
+            self.seen_expiry.remove(&(exp, id.clone()));
+            if self.seen_intents.get(&id).copied() == Some(exp) {
+                self.seen_intents.remove(&id);
+            }
+        }
     }
 
     /// Verifies and admits a [`SignedFetchIntent`], charging the daily covert-channel budget only
@@ -337,13 +387,27 @@ impl AirKissLockGate {
             return Err(AirKissError::PolicyDenied("invalid intent identifier"));
         }
         // Freshness check (reject stale replays and far-future timestamps > 60s skew).
+        let now_ms = now.unix_millis();
         let max_age_ms =
             i64::try_from(self.policy.max_intent_age_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
-        if now.unix_millis() > intent.created_at.unix_millis().saturating_add(max_age_ms)
-            || intent.created_at.unix_millis() > now.unix_millis().saturating_add(60_000)
+        if now_ms > intent.created_at.unix_millis().saturating_add(max_age_ms)
+            || intent.created_at.unix_millis() > now_ms.saturating_add(60_000)
         {
             return Err(AirKissError::PolicyDenied(
                 "request timestamp is expired or out of window",
+            ));
+        }
+
+        // Bounded replay protection: reject duplicate intent_ids before charging budget.
+        self.prune_expired_replays(now_ms);
+        if self.seen_intents.contains_key(&intent.intent_id) {
+            return Err(AirKissError::PolicyDenied(
+                "replayed request identifier rejected",
+            ));
+        }
+        if self.seen_intents.len() >= MAX_REPLAY_ENTRIES {
+            return Err(AirKissError::PolicyDenied(
+                "replay protection window is at capacity",
             ));
         }
 
@@ -380,10 +444,8 @@ impl AirKissLockGate {
             ));
         }
 
-        // Reject secret-bearing URLs (JWTs, cloud signatures, auth tokens).
-        if matches!(intent.resource, ResourceUri::Http(_))
-            && redact_url(raw_uri, RedactMode::Record).redacted
-        {
+        // Reject secret-bearing URLs (JWTs, cloud signatures, auth tokens) across HTTP, AIRKISS, and PIR.
+        if has_sensitive_uri_params(&intent.resource) {
             return Err(AirKissError::PolicyDenied(
                 "outbound address appears to contain sensitive parameters",
             ));
@@ -405,6 +467,20 @@ impl AirKissLockGate {
             self.ledger
                 .try_charge(now, wire_len as u64, self.policy.daily_byte_budget)?;
 
+        // Record admitted intent_id for `max_intent_age_secs + 60s` so replays cannot pass freshness.
+        let replay_window_ms = i64::try_from(
+            self.policy
+                .max_intent_age_secs
+                .saturating_add(60)
+                .saturating_mul(1000),
+        )
+        .unwrap_or(i64::MAX);
+        let replay_expires_at = now_ms.saturating_add(replay_window_ms);
+        self.seen_intents
+            .insert(intent.intent_id.clone(), replay_expires_at);
+        self.seen_expiry
+            .insert((replay_expires_at, intent.intent_id.clone()));
+
         Ok(AdmittedIntent {
             intent,
             signer_key_id,
@@ -424,6 +500,26 @@ impl AirKissLockGate {
     }
 }
 
+fn has_sensitive_uri_params(resource: &ResourceUri) -> bool {
+    match resource {
+        ResourceUri::Http(u) => redact_url(u.expose(), RedactMode::Record).redacted,
+        ResourceUri::AirKiss(u) => {
+            let Some((_, rest)) = u.expose().split_once("://") else {
+                return true;
+            };
+            redact_url(&format!("https://{rest}"), RedactMode::Record).redacted
+        }
+        ResourceUri::Pir(u) => {
+            let Some((_, rest)) = u.expose().split_once("://") else {
+                return true;
+            };
+            redact_url(&format!("https://{rest}"), RedactMode::Record).redacted
+        }
+        // `OciRef::parse` already forbids userinfo, queries, and fragments.
+        ResourceUri::Oci(_) => false,
+    }
+}
+
 fn host_matches_allowlist(host: &str, allowlist: &[String]) -> bool {
     let host_trimmed = host.trim_matches(['[', ']']);
     allowlist.iter().any(|entry| {
@@ -436,9 +532,20 @@ fn host_matches_allowlist(host: &str, allowlist: &[String]) -> bool {
     })
 }
 
+fn is_private_or_internal_v4(v4: Ipv4Addr) -> bool {
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.octets()[0] == 0
+        || v4.is_broadcast()
+        || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64) // CGNAT 100.64/10
+}
+
 fn is_private_or_internal_host(host: &str) -> bool {
-    let bare = host.trim_matches(['[', ']']);
-    if bare == "localhost"
+    let bare = host.trim_matches(['[', ']']).trim_end_matches('.');
+    if bare.is_empty()
+        || bare == "localhost"
         || bare.ends_with(".localhost")
         || bare.ends_with(".local")
         || bare.ends_with(".internal")
@@ -448,15 +555,11 @@ fn is_private_or_internal_host(host: &str) -> bool {
     }
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64) // CGNAT 100.64/10
-            }
+            IpAddr::V4(v4) => is_private_or_internal_v4(v4),
             IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                    return is_private_or_internal_v4(v4);
+                }
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_unique_local()
@@ -481,16 +584,20 @@ mod tests {
         }
     }
 
-    fn intent(uri: &str, topic: &str, ts: Timestamp) -> FetchIntent {
+    fn intent_with_id(id: &str, uri: &str, topic: &str, ts: Timestamp) -> FetchIntent {
         FetchIntent {
             version: 1,
-            intent_id: "01J00000000000000000000001".into(),
+            intent_id: id.into(),
             created_at: ts,
             resource: ResourceUri::parse(uri).unwrap(),
             topic: topic.into(),
             max_bytes: 10 * 1024 * 1024,
             expected_sha256: None,
         }
+    }
+
+    fn intent(uri: &str, topic: &str, ts: Timestamp) -> FetchIntent {
+        intent_with_id("01J00000000000000000000001", uri, topic, ts)
     }
 
     #[test]
@@ -500,7 +607,12 @@ mod tests {
         let day1 = Timestamp::from_unix_millis(1_760_000_000_000).unwrap();
 
         let cbor_frame = SignedFetchIntent::sign(
-            &intent("https://nvd.nist.gov/feeds/2026.json", "cve/nvd", day1),
+            &intent_with_id(
+                "01J00000000000000000000001",
+                "https://nvd.nist.gov/feeds/2026.json",
+                "cve/nvd",
+                day1,
+            ),
             IntentEncoding::Cbor,
             &sk,
         )
@@ -509,7 +621,8 @@ mod tests {
         assert_eq!(res1.intent.topic, "cve/nvd");
 
         let jcs_frame = SignedFetchIntent::sign(
-            &intent(
+            &intent_with_id(
+                "01J00000000000000000000002",
                 "https://data.sec.gov/api/xbrl/company.json",
                 "filings/sec",
                 day1,
@@ -521,16 +634,32 @@ mod tests {
         let res2 = gate.admit(&jcs_frame, day1).unwrap();
         assert_eq!(res2.intent.topic, "filings/sec");
 
-        // Third intent pushes past 600-byte daily covert-channel budget.
+        // Third distinct intent pushes past 750-byte daily covert-channel budget.
+        let third_frame = SignedFetchIntent::sign(
+            &intent_with_id(
+                "01J00000000000000000000003",
+                "https://data.sec.gov/api/xbrl/company2.json",
+                "filings/sec",
+                day1,
+            ),
+            IntentEncoding::Jcs,
+            &sk,
+        )
+        .unwrap();
         assert!(matches!(
-            gate.admit(&jcs_frame, day1),
+            gate.admit(&third_frame, day1),
             Err(AirKissError::BudgetExceeded)
         ));
 
         // Next UTC day resets budget cleanly.
         let day2 = Timestamp::from_unix_millis(1_760_000_000_000 + 86_400_000).unwrap();
         let next_day_frame = SignedFetchIntent::sign(
-            &intent("https://nvd.nist.gov/feeds/2026-day2.json", "cve/nvd", day2),
+            &intent_with_id(
+                "01J00000000000000000000004",
+                "https://nvd.nist.gov/feeds/2026-day2.json",
+                "cve/nvd",
+                day2,
+            ),
             IntentEncoding::Cbor,
             &sk,
         )
@@ -614,5 +743,211 @@ mod tests {
 
         // Rejected intents must never consume daily quota.
         assert_eq!(gate.used_today(now), 0);
+    }
+
+    #[test]
+    fn rejects_non_canonical_cbor_and_jcs_covert_smuggling() {
+        let sk = SigningKey::from_bytes(&[33u8; 32]);
+        let now = Timestamp::from_unix_millis(1_760_000_000_000).unwrap();
+        let mut gate = AirKissLockGate::new(sample_policy(&sk));
+        let base = intent("https://nvd.nist.gov/feeds/2026.json", "cve/nvd", now);
+
+        // 1. CBOR trailing covert bytes appended after valid CBOR map.
+        let mut smuggled_cbor = base.encode(IntentEncoding::Cbor).unwrap();
+        smuggled_cbor.extend_from_slice(b"SECRET-COVERT-TRAILER");
+        assert!(FetchIntent::decode(IntentEncoding::Cbor, &smuggled_cbor).is_err());
+        let sig_cbor = sk
+            .sign(&signing_message(IntentEncoding::Cbor, &smuggled_cbor))
+            .to_bytes()
+            .to_vec();
+        let bad_cbor_frame = SignedFetchIntent {
+            encoding: IntentEncoding::Cbor,
+            payload: smuggled_cbor,
+            key_id: key_id_for(&sk.verifying_key()),
+            signature: sig_cbor,
+        };
+        assert!(matches!(
+            gate.admit(&bad_cbor_frame, now),
+            Err(AirKissError::Malformed(_))
+        ));
+
+        // 2. JCS whitespace padding & unicode-escape smuggling (`\u0063ve/nvd`).
+        let jcs_str = String::from_utf8(base.encode(IntentEncoding::Jcs).unwrap()).unwrap();
+        let padded_jcs = format!("  {jcs_str}  ").into_bytes();
+        assert!(FetchIntent::decode(IntentEncoding::Jcs, &padded_jcs).is_err());
+
+        let escaped_jcs = jcs_str.replacen("cve/nvd", "\\u0063ve/nvd", 1).into_bytes();
+        let sig_jcs = sk
+            .sign(&signing_message(IntentEncoding::Jcs, &escaped_jcs))
+            .to_bytes()
+            .to_vec();
+        let bad_jcs_frame = SignedFetchIntent {
+            encoding: IntentEncoding::Jcs,
+            payload: escaped_jcs,
+            key_id: key_id_for(&sk.verifying_key()),
+            signature: sig_jcs,
+        };
+        assert!(matches!(
+            gate.admit(&bad_jcs_frame, now),
+            Err(AirKissError::Malformed(_))
+        ));
+        assert_eq!(gate.used_today(now), 0);
+    }
+
+    #[test]
+    fn rejects_replayed_intent_ids_without_draining_budget_and_prunes_expired_entries() {
+        let sk = SigningKey::from_bytes(&[44u8; 32]);
+        let mut policy = sample_policy(&sk);
+        policy.daily_byte_budget = 10_000;
+        policy.max_intent_age_secs = 60;
+        let mut gate = AirKissLockGate::new(policy);
+        let t0 = Timestamp::from_unix_millis(1_760_000_000_000).unwrap();
+
+        let frame = SignedFetchIntent::sign(
+            &intent_with_id(
+                "01JREPLAY00000000000000001",
+                "https://nvd.nist.gov/feeds/2026.json",
+                "cve/nvd",
+                t0,
+            ),
+            IntentEncoding::Cbor,
+            &sk,
+        )
+        .unwrap();
+
+        gate.admit(&frame, t0).unwrap();
+        let used_after_first = gate.used_today(t0);
+        assert!(used_after_first > 0);
+        assert_eq!(gate.tracked_replay_ids(), 1);
+
+        // Immediate replay is rejected and does NOT charge daily budget.
+        assert!(matches!(
+            gate.admit(&frame, t0),
+            Err(AirKissError::PolicyDenied(_))
+        ));
+        assert_eq!(gate.used_today(t0), used_after_first);
+
+        // Advance past max_intent_age_secs + 60s (120s + 1s = 121s): expired replay entry is pruned
+        // when the next fresh intent arrives.
+        let t1 = Timestamp::from_unix_millis(t0.unix_millis() + 121_000).unwrap();
+        let fresh = SignedFetchIntent::sign(
+            &intent_with_id(
+                "01JREPLAY00000000000000002",
+                "https://nvd.nist.gov/feeds/2026.json",
+                "cve/nvd",
+                t1,
+            ),
+            IntentEncoding::Cbor,
+            &sk,
+        )
+        .unwrap();
+        gate.admit(&fresh, t1).unwrap();
+        assert_eq!(gate.tracked_replay_ids(), 1);
+    }
+
+    #[test]
+    fn blocks_ipv4_mapped_ipv6_trailing_dot_hosts_and_sensitive_airkiss_or_pir_queries() {
+        let sk = SigningKey::from_bytes(&[55u8; 32]);
+        let now = Timestamp::from_unix_millis(1_760_000_000_000).unwrap();
+
+        // Direct unit checks on private/internal host normalization.
+        for private in [
+            "[::ffff:127.0.0.1]",
+            "[::ffff:7f00:1]",
+            "[::ffff:10.0.0.1]",
+            "[::ffff:a00:1]",
+            "[::1]",
+            "localhost.",
+            "foo.local.",
+            "service.internal.",
+        ] {
+            assert!(
+                is_private_or_internal_host(private),
+                "expected {private} to be classified as private/internal"
+            );
+        }
+
+        // End-to-end gate checks even when attacker hosts are mistakenly in allowlist.
+        let mut policy = sample_policy(&sk);
+        policy.allowed_hosts.extend([
+            "::ffff:7f00:1".into(),
+            "::ffff:a00:1".into(),
+            "localhost.".into(),
+            "foo.local.".into(),
+            "diode.example".into(),
+            "pir.example".into(),
+        ]);
+        let mut gate = AirKissLockGate::new(policy);
+
+        for (i, uri) in [
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:10.0.0.1]/secret",
+            "https://localhost./secret",
+            "https://foo.local./secret",
+            "airkiss+lock://[::1]:49000/feeds/nvd",
+            "airkiss+lock://diode.example/feeds/nvd?token=LEAKED-SECRET",
+            "pir://pir.example/threat-intel/42?api_key=LEAKED-KEY",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let frame = SignedFetchIntent::sign(
+                &intent_with_id(
+                    &format!("01JBLOCK00000000000000000{i}"),
+                    uri,
+                    "cve/nvd",
+                    now,
+                ),
+                IntentEncoding::Cbor,
+                &sk,
+            )
+            .unwrap();
+            assert!(
+                matches!(gate.admit(&frame, now), Err(AirKissError::PolicyDenied(_))),
+                "URI {uri} must be blocked"
+            );
+        }
+
+        // Clean AirKiss / PIR URIs without sensitive params still succeed.
+        let clean_ak = SignedFetchIntent::sign(
+            &intent_with_id(
+                "01JCLEAN000000000000000001",
+                "airkiss+lock://diode.example/feeds/nvd?version=2",
+                "cve/nvd",
+                now,
+            ),
+            IntentEncoding::Cbor,
+            &sk,
+        )
+        .unwrap();
+        assert!(gate.admit(&clean_ak, now).is_ok());
+
+        let clean_pir = SignedFetchIntent::sign(
+            &intent_with_id(
+                "01JCLEAN000000000000000002",
+                "pir://pir.example/threat-intel/42?page=1",
+                "cve/nvd",
+                now,
+            ),
+            IntentEncoding::Cbor,
+            &sk,
+        )
+        .unwrap();
+        assert!(gate.admit(&clean_pir, now).is_ok());
+    }
+
+    #[test]
+    fn covert_budget_ledger_prunes_buckets_older_than_two_days() {
+        let mut ledger = CovertBudgetLedger::new();
+        let base_ms = 1_760_000_000_000i64;
+        for day_offset in 0..10i64 {
+            let ts = Timestamp::from_unix_millis(base_ms + day_offset * 86_400_000).unwrap();
+            ledger.try_charge(ts, 100, 1000).unwrap();
+            assert!(
+                ledger.tracked_days() <= 3,
+                "ledger must never retain more than today + 2 prior days (got {})",
+                ledger.tracked_days()
+            );
+        }
     }
 }

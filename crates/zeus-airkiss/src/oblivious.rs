@@ -43,6 +43,10 @@ const HPKE_MODE_BASE: u8 = 0x00;
 pub const OHTTP_REQ_MEDIA_TYPE: &str = "message/ohttp-req";
 /// RFC 9458 media type for encapsulated OHTTP responses.
 pub const OHTTP_RES_MEDIA_TYPE: &str = "message/ohttp-res";
+/// Default maximum response body size buffered by [`LocalOhttpRelay`] (16 MiB).
+pub const MAX_OHTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum expanded SimplePIR public LWE matrix size in bytes (64 MiB).
+const MAX_PIR_MATRIX_BYTES: usize = 64 * 1024 * 1024;
 
 fn labeled_extract(suite_id: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut labeled_ikm = Zeroizing::new(Vec::with_capacity(
@@ -263,7 +267,8 @@ fn encode_len_prefixed(bytes: &[u8], out: &mut Vec<u8>) -> AirKissResult<()> {
 }
 
 fn decode_len_prefixed<'a>(input: &'a [u8], pos: &mut usize) -> AirKissResult<&'a [u8]> {
-    let len = decode_varint(input, pos)? as usize;
+    let len = usize::try_from(decode_varint(input, pos)?)
+        .map_err(|_| AirKissError::Malformed("field length exceeds addressable memory"))?;
     let end = pos
         .checked_add(len)
         .ok_or(AirKissError::Malformed("length overflow"))?;
@@ -363,17 +368,50 @@ pub fn decode_bhttp_request(bytes: &[u8]) -> AirKissResult<BhttpRequest> {
     let headers = decode_headers(bytes, &mut pos)?;
     let body = decode_len_prefixed(bytes, &mut pos)?.to_vec();
     let _trailers = decode_len_prefixed(bytes, &mut pos)?;
+    if bytes[pos..].iter().any(|&b| b != 0) {
+        return Err(AirKissError::Malformed(
+            "unexpected non-zero trailing bytes in Binary HTTP request",
+        ));
+    }
 
     let method =
         Method::from_bytes(method_b).map_err(|_| AirKissError::Malformed("invalid HTTP method"))?;
     let scheme =
         std::str::from_utf8(scheme_b).map_err(|_| AirKissError::Malformed("invalid URL scheme"))?;
+    if !matches!(scheme, "http" | "https") {
+        return Err(AirKissError::Malformed(
+            "unsupported Binary HTTP URL scheme",
+        ));
+    }
     let authority = std::str::from_utf8(authority_b)
         .map_err(|_| AirKissError::Malformed("invalid URL authority"))?;
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#'))
+    {
+        return Err(AirKissError::Malformed(
+            "invalid Binary HTTP authority component",
+        ));
+    }
     let path =
         std::str::from_utf8(path_b).map_err(|_| AirKissError::Malformed("invalid URL path"))?;
+    if !path.is_empty() && !path.starts_with('/') {
+        return Err(AirKissError::Malformed(
+            "Binary HTTP path must be empty or begin with '/'",
+        ));
+    }
     let url = Url::from_str(&format!("{scheme}://{authority}{path}"))
         .map_err(|_| AirKissError::Malformed("invalid reconstructed URL"))?;
+    if url.scheme() != scheme
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+    {
+        return Err(AirKissError::Malformed(
+            "reconstructed URL failed authority integrity check",
+        ));
+    }
     Ok(BhttpRequest {
         method,
         url,
@@ -410,6 +448,11 @@ pub fn decode_bhttp_response(bytes: &[u8]) -> AirKissResult<BhttpResponse> {
     let headers = decode_headers(bytes, &mut pos)?;
     let body = decode_len_prefixed(bytes, &mut pos)?.to_vec();
     let _trailers = decode_len_prefixed(bytes, &mut pos)?;
+    if bytes[pos..].iter().any(|&b| b != 0) {
+        return Err(AirKissError::Malformed(
+            "unexpected non-zero trailing bytes in Binary HTTP response",
+        ));
+    }
     Ok(BhttpResponse {
         status,
         headers,
@@ -489,7 +532,9 @@ pub struct OhttpClientContext {
 
 impl OhttpClientContext {
     /// Decapsulates an RFC 9458 `message/ohttp-res` payload into a [`BhttpResponse`].
-    pub fn decapsulate_response(&self, encapsulated: &[u8]) -> AirKissResult<BhttpResponse> {
+    ///
+    /// Consumes `self` to enforce RFC 9458 single-use request/response semantics.
+    pub fn decapsulate_response(self, encapsulated: &[u8]) -> AirKissResult<BhttpResponse> {
         if encapsulated.len() < 32 + 16 {
             return Err(AirKissError::Malformed("encapsulated response too short"));
         }
@@ -538,7 +583,9 @@ pub struct OhttpServerContext {
 
 impl OhttpServerContext {
     /// Encapsulates a [`BhttpResponse`] into RFC 9458 `message/ohttp-res` bytes.
-    pub fn encapsulate_response(&self, response: &BhttpResponse) -> AirKissResult<Vec<u8>> {
+    ///
+    /// Consumes `self` to enforce RFC 9458 single-use response encapsulation.
+    pub fn encapsulate_response(self, response: &BhttpResponse) -> AirKissResult<Vec<u8>> {
         let bhttp = encode_bhttp_response(response)?;
         let mut response_nonce = [0u8; 32];
         rand::rng().fill_bytes(&mut response_nonce);
@@ -713,13 +760,26 @@ impl HttpTransport for OhttpTransport {
 pub struct LocalOhttpRelay {
     gateway: Arc<OhttpGateway>,
     origin: Arc<dyn HttpTransport>,
+    max_response_bytes: usize,
 }
 
 impl LocalOhttpRelay {
-    /// Creates a local relay forwarding decapsulated requests through `gateway` to `origin`.
+    /// Creates a local relay forwarding decapsulated requests through `gateway` to `origin`,
+    /// enforcing [`MAX_OHTTP_RESPONSE_BYTES`] (16 MiB) on buffered origin response bodies.
     #[must_use]
     pub fn new(gateway: Arc<OhttpGateway>, origin: Arc<dyn HttpTransport>) -> Self {
-        Self { gateway, origin }
+        Self {
+            gateway,
+            origin,
+            max_response_bytes: MAX_OHTTP_RESPONSE_BYTES,
+        }
+    }
+
+    /// Overrides the maximum buffered response body size in bytes.
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
     }
 }
 
@@ -754,7 +814,14 @@ impl OhttpRelayClient for LocalOhttpRelay {
         let mut body = Vec::new();
         let mut stream = origin_res.body;
         while let Some(chunk) = stream.next().await {
-            body.extend_from_slice(&chunk?);
+            let chunk = chunk?;
+            if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                return Err(TransportError::new(
+                    TransportFailure::ProtocolViolation,
+                    "encrypted relay response exceeded maximum allowed size",
+                ));
+            }
+            body.extend_from_slice(&chunk);
         }
         let enc_res = server_ctx
             .encapsulate_response(&BhttpResponse {
@@ -808,6 +875,59 @@ pub struct SimplePirHint {
     pub hint: Vec<u32>,
 }
 
+impl SimplePirHint {
+    /// Validates all hint dimensions and bounds using checked arithmetic so untrusted server hints
+    /// can never trigger division-by-zero, slice out-of-bounds panics, or allocation OOM.
+    pub fn validate(&self) -> AirKissResult<()> {
+        if !(2..=8000).contains(&self.cols) {
+            return Err(AirKissError::Malformed("PIR columns out of bounds"));
+        }
+        if self.rows == 0 {
+            return Err(AirKissError::Malformed("PIR rows must be non-zero"));
+        }
+        if self.lwe_dim < 16 {
+            return Err(AirKissError::Malformed("PIR LWE dimension too small"));
+        }
+        if self.record_bytes == 0 {
+            return Err(AirKissError::Malformed("PIR record_bytes must be non-zero"));
+        }
+        let capacity = self
+            .rows
+            .checked_mul(self.cols)
+            .ok_or(AirKissError::Malformed("PIR grid dimensions overflow"))?;
+        if self.num_records == 0 || self.num_records > capacity {
+            return Err(AirKissError::Malformed(
+                "PIR num_records outside grid capacity",
+            ));
+        }
+        let total_slices = self
+            .rows
+            .checked_mul(self.record_bytes)
+            .ok_or(AirKissError::Malformed("PIR slice count overflow"))?;
+        let expected_hint_len = total_slices
+            .checked_mul(self.lwe_dim)
+            .ok_or(AirKissError::Malformed("PIR hint dimensions overflow"))?;
+        if self.hint.len() != expected_hint_len {
+            return Err(AirKissError::Malformed(
+                "PIR hint length does not match declared dimensions",
+            ));
+        }
+        let matrix_bytes = self
+            .cols
+            .checked_mul(self.lwe_dim)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(AirKissError::Malformed(
+                "PIR LWE matrix dimensions overflow",
+            ))?;
+        if matrix_bytes > MAX_PIR_MATRIX_BYTES {
+            return Err(AirKissError::Malformed(
+                "PIR LWE matrix exceeds safety ceiling",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// One online encrypted LWE PIR query vector `qu = A * s + e + Delta * u_col (mod 2^32)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimplePirQuery {
@@ -826,19 +946,25 @@ pub struct SimplePirAnswer {
 
 /// Generates the deterministic public random LWE matrix `A` (`cols x lwe_dim`) from `seed` via
 /// BLAKE3 XOF.
-fn expand_lwe_matrix(seed: &[u8; 32], cols: usize, lwe_dim: usize) -> Vec<u32> {
+fn expand_lwe_matrix(seed: &[u8; 32], cols: usize, lwe_dim: usize) -> AirKissResult<Vec<u32>> {
+    let count = cols
+        .checked_mul(lwe_dim)
+        .ok_or(AirKissError::Malformed("PIR matrix dimensions overflow"))?;
+    let raw_bytes = count
+        .checked_mul(4)
+        .filter(|&n| n <= MAX_PIR_MATRIX_BYTES)
+        .ok_or(AirKissError::Malformed("PIR matrix exceeds memory ceiling"))?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"airkiss-simplepir-matrix-A\0");
     hasher.update(seed);
     let mut reader = hasher.finalize_xof();
-    let count = cols * lwe_dim;
-    let mut raw = vec![0u8; count * 4];
+    let mut raw = vec![0u8; raw_bytes];
     reader.fill(&mut raw);
     let mut matrix = Vec::with_capacity(count);
     for chunk in raw.as_chunks::<4>().0 {
         matrix.push(u32::from_le_bytes(*chunk));
     }
-    matrix
+    Ok(matrix)
 }
 
 struct PirCorpus {
@@ -891,8 +1017,16 @@ impl SimplePirServer {
             return Err(AirKissError::Malformed("PIR corpus exceeds noise budget"));
         }
         let rows = num_records.div_ceil(cols);
-        let total_slices = rows * record_bytes;
-        let mut db = vec![0u8; total_slices * cols];
+        let total_slices = rows
+            .checked_mul(record_bytes)
+            .ok_or(AirKissError::Malformed("PIR database dimensions overflow"))?;
+        let db_len = total_slices
+            .checked_mul(cols)
+            .ok_or(AirKissError::Malformed("PIR database size overflow"))?;
+        let hint_len = total_slices
+            .checked_mul(lwe_dim)
+            .ok_or(AirKissError::Malformed("PIR hint size overflow"))?;
+        let mut db = vec![0u8; db_len];
         for (idx, rec) in records.iter().enumerate() {
             let r = idx / cols;
             let c = idx % cols;
@@ -900,9 +1034,9 @@ impl SimplePirServer {
                 db[(r * record_bytes + b) * cols + c] = byte;
             }
         }
-        let matrix_a = expand_lwe_matrix(&matrix_seed, cols, lwe_dim);
+        let matrix_a = expand_lwe_matrix(&matrix_seed, cols, lwe_dim)?;
         // Offline hint H = D * A (mod 2^32): dimensions (rows * record_bytes) x lwe_dim.
-        let mut hint_vec = vec![0u32; total_slices * lwe_dim];
+        let mut hint_vec = vec![0u32; hint_len];
         for slice in 0..total_slices {
             let db_row = &db[slice * cols..(slice + 1) * cols];
             let hint_row = &mut hint_vec[slice * lwe_dim..(slice + 1) * lwe_dim];
@@ -983,10 +1117,23 @@ pub struct SimplePirClient {
 
 impl SimplePirClient {
     /// Creates a PIR client talking to `server` using offline hints cached locally.
+    ///
+    /// Hint bounds are still validated before every query/recovery; prefer [`Self::try_new`] when
+    /// constructing from untrusted server hints to fail eagerly at load time.
     #[must_use]
     pub fn new(server: Arc<SimplePirServer>, hints: Vec<SimplePirHint>) -> Self {
         let map = hints.into_iter().map(|h| (h.corpus.clone(), h)).collect();
         Self { server, hints: map }
+    }
+
+    /// Creates a PIR client after validating every offline [`SimplePirHint`] upfront.
+    pub fn try_new(server: Arc<SimplePirServer>, hints: Vec<SimplePirHint>) -> AirKissResult<Self> {
+        let mut map = BTreeMap::new();
+        for hint in hints {
+            hint.validate()?;
+            map.insert(hint.corpus.clone(), hint);
+        }
+        Ok(Self { server, hints: map })
     }
 
     /// Builds a fresh randomized LWE query for `(corpus, index)` without sending it yet.
@@ -996,6 +1143,7 @@ impl SimplePirClient {
         index: usize,
     ) -> AirKissResult<(SimplePirQuery, SimplePirClientState)> {
         let hint = self.hints.get(corpus).ok_or(AirKissError::NotFound)?;
+        hint.validate()?;
         if index >= hint.num_records {
             return Err(AirKissError::NotFound);
         }
@@ -1007,7 +1155,7 @@ impl SimplePirClient {
         for s in secret.iter_mut() {
             *s = rng.random();
         }
-        let matrix_a = expand_lwe_matrix(&hint.matrix_seed, hint.cols, hint.lwe_dim);
+        let matrix_a = expand_lwe_matrix(&hint.matrix_seed, hint.cols, hint.lwe_dim)?;
         let mut vector = vec![0u32; hint.cols];
         for (c, qu_c) in vector.iter_mut().enumerate() {
             let a_row = &matrix_a[c * hint.lwe_dim..(c + 1) * hint.lwe_dim];
@@ -1043,7 +1191,16 @@ impl SimplePirClient {
         answer: &SimplePirAnswer,
     ) -> AirKissResult<Vec<u8>> {
         let hint = self.hints.get(corpus).ok_or(AirKissError::NotFound)?;
-        let expected_len = hint.rows * hint.record_bytes;
+        hint.validate()?;
+        if state.row >= hint.rows || state.secret.len() != hint.lwe_dim {
+            return Err(AirKissError::Malformed(
+                "PIR client state does not match corpus hint",
+            ));
+        }
+        let expected_len = hint
+            .rows
+            .checked_mul(hint.record_bytes)
+            .ok_or(AirKissError::Malformed("PIR answer dimensions overflow"))?;
         if answer.values.len() != expected_len {
             return Err(AirKissError::Malformed("PIR answer dimension mismatch"));
         }
@@ -1269,5 +1426,180 @@ mod tests {
             client.fetch_record("threat-intel", 64).await,
             Err(AirKissError::NotFound)
         ));
+    }
+
+    #[test]
+    fn simple_pir_rejects_hostile_untrusted_hints_without_panicking() {
+        let server = Arc::new(SimplePirServer::new());
+        let valid_hint = SimplePirHint {
+            corpus: "c".into(),
+            lwe_dim: 16,
+            rows: 2,
+            cols: 2,
+            record_bytes: 4,
+            num_records: 4,
+            matrix_seed: [0u8; 32],
+            hint: vec![0u32; 2 * 4 * 16],
+        };
+        assert!(valid_hint.validate().is_ok());
+
+        let hostile_hints = [
+            // cols = 0 -> would divide by zero
+            SimplePirHint {
+                cols: 0,
+                ..valid_hint.clone()
+            },
+            // cols = 1 -> below minimum 2
+            SimplePirHint {
+                cols: 1,
+                ..valid_hint.clone()
+            },
+            // cols > 8000 -> violates noise budget
+            SimplePirHint {
+                cols: 8001,
+                ..valid_hint.clone()
+            },
+            // rows = 0
+            SimplePirHint {
+                rows: 0,
+                hint: Vec::new(),
+                ..valid_hint.clone()
+            },
+            // lwe_dim < 16
+            SimplePirHint {
+                lwe_dim: 8,
+                hint: vec![0u32; 2 * 4 * 8],
+                ..valid_hint.clone()
+            },
+            // record_bytes = 0
+            SimplePirHint {
+                record_bytes: 0,
+                hint: Vec::new(),
+                ..valid_hint.clone()
+            },
+            // num_records > rows * cols
+            SimplePirHint {
+                num_records: 5,
+                ..valid_hint.clone()
+            },
+            // truncated hint buffer -> would panic slice indexing in recover_record
+            SimplePirHint {
+                hint: vec![0u32; 4],
+                ..valid_hint.clone()
+            },
+            // overflow rows * cols
+            SimplePirHint {
+                rows: usize::MAX,
+                cols: 2,
+                ..valid_hint.clone()
+            },
+            // huge lwe_dim matrix amplification
+            SimplePirHint {
+                cols: 8000,
+                lwe_dim: 100_000,
+                ..valid_hint.clone()
+            },
+        ];
+
+        for bad in hostile_hints {
+            assert!(
+                matches!(bad.validate(), Err(AirKissError::Malformed(_))),
+                "hostile hint must fail validation: {bad:?}"
+            );
+            assert!(SimplePirClient::try_new(server.clone(), vec![bad.clone()]).is_err());
+            // Even when passed through backward-compatible `new`, build_query and recover_record
+            // must return Err rather than panicking!
+            let client = SimplePirClient::new(server.clone(), vec![bad]);
+            assert!(client.build_query("c", 0).is_err());
+            let fake_state = SimplePirClientState {
+                row: 0,
+                secret: Zeroizing::new(vec![0u32; 16]),
+            };
+            let fake_ans = SimplePirAnswer {
+                values: vec![0u32; 8],
+            };
+            assert!(client.recover_record("c", &fake_state, &fake_ans).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn bhttp_blocks_scheme_path_authority_hijack_trailing_bytes_and_relay_cap() {
+        fn raw_bhttp_req(scheme: &str, authority: &str, path: &str, trailing: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            encode_varint(0, &mut out).unwrap();
+            encode_len_prefixed(b"GET", &mut out).unwrap();
+            encode_len_prefixed(scheme.as_bytes(), &mut out).unwrap();
+            encode_len_prefixed(authority.as_bytes(), &mut out).unwrap();
+            encode_len_prefixed(path.as_bytes(), &mut out).unwrap();
+            encode_varint(0, &mut out).unwrap(); // headers
+            encode_varint(0, &mut out).unwrap(); // body
+            encode_varint(0, &mut out).unwrap(); // trailers
+            out.extend_from_slice(trailing);
+            out
+        }
+
+        // 1. Disallowed schemes (file://, ftp://, javascript:).
+        assert!(
+            decode_bhttp_request(&raw_bhttp_req("file", "localhost", "/etc/passwd", &[])).is_err()
+        );
+        assert!(decode_bhttp_request(&raw_bhttp_req("ftp", "example.com", "/x", &[])).is_err());
+
+        // 2. Path authority-hijack (`path = "@evil.com/x"`).
+        assert!(
+            decode_bhttp_request(&raw_bhttp_req("https", "good.example", "@evil.com/x", &[]))
+                .is_err()
+        );
+
+        // 3. Authority userinfo injection (`authority = "good@evil.com"`).
+        assert!(decode_bhttp_request(&raw_bhttp_req("https", "good@evil.com", "/x", &[])).is_err());
+
+        // 4. Non-zero trailing smuggling bytes rejected; RFC 9292 zero padding accepted.
+        assert!(
+            decode_bhttp_request(&raw_bhttp_req("https", "good.example", "/ok", &[0x01])).is_err()
+        );
+        let ok = decode_bhttp_request(&raw_bhttp_req(
+            "https",
+            "good.example",
+            "/ok",
+            &[0x00, 0x00],
+        ))
+        .unwrap();
+        assert_eq!(ok.url.as_str(), "https://good.example/ok");
+
+        // 5. Response body cap enforced by LocalOhttpRelay.
+        struct OversizedOrigin;
+        #[async_trait]
+        impl HttpTransport for OversizedOrigin {
+            async fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+                let big = Bytes::from(vec![b'A'; 2048]);
+                Ok(HttpResponse {
+                    status: StatusCode::OK,
+                    version: Version::HTTP_11,
+                    headers: HeaderMap::new(),
+                    url: request.url,
+                    body: Box::pin(futures::stream::once(async move { Ok(big) })),
+                })
+            }
+        }
+        let gateway = Arc::new(OhttpGateway::generate(9));
+        let relay = LocalOhttpRelay::new(gateway.clone(), Arc::new(OversizedOrigin))
+            .with_max_response_bytes(1024);
+        let req = BhttpRequest {
+            method: Method::GET,
+            url: Url::parse("https://good.example/big").unwrap(),
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+        };
+        let (enc_req, _ctx) = encapsulate_ohttp_request(&gateway.key_config(), &req).unwrap();
+        let err = relay
+            .post_ohttp(
+                &Url::parse("https://relay.example/ohttp").unwrap(),
+                Bytes::from(enc_req),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, TransportFailure::ProtocolViolation);
     }
 }

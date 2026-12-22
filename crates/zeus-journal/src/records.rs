@@ -105,6 +105,13 @@ pub struct VerifyResult {
     /// finalization recovery rechecks opened bytes and never treats matching metadata as a digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime_ms: Option<u64>,
+    /// Elevated cryptographic verification basis established during ingest/finalization (e.g.
+    /// `SigstoreAttested`), when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_basis: Option<zeus_types::VerificationBasis>,
+    /// Ordered CDR / content-transformation provenance steps applied during finalization.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub converter_chain: Vec<zeus_verify::provenance::ConverterStep>,
 }
 
 /// Which side of the rename a crash fell on is decided by this record (03 section 8.2).

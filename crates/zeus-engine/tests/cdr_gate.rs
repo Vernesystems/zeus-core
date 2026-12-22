@@ -293,12 +293,215 @@ async fn finalize_cdr_gate_blocks_pickle_sanitizes_html_quarantines_injection_an
         valid_st
     );
 
-    // Confirm audit log captured CDR enforcement records.
+    // Confirm audit log captured CDR enforcement records with converter_chain provenance.
+    let cdr_records: Vec<_> = audit
+        .to_values()
+        .into_iter()
+        .filter(|r| r["action"] == "file.cdr_checked")
+        .collect();
+    assert!(!cdr_records.is_empty());
     assert!(
-        audit
-            .to_values()
-            .iter()
-            .any(|r| r["action"] == "file.cdr_checked")
+        cdr_records.iter().any(|r| {
+            r["data"]["converter_chain"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        }),
+        "file.cdr_checked audit record must propagate converter_chain"
     );
     engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_finalize_refuses_truncation_catches_tail_zip_polyglot_and_propagates_metadata() {
+    use zeus_types::VerificationBasis;
+    use zeus_verify::cdr::{CdrAction, CdrInput, CdrStage, CdrStageOutcome};
+
+    let dir = TempDir::new().unwrap();
+    let downloads = dir.path().join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let journal = Journal::open(
+        &dir.path().join("journal.redb"),
+        &JournalOptions::default(),
+        Arc::new(SystemClock::new()),
+    )
+    .unwrap();
+    let ids = IdGenerator::new();
+    let audit = Arc::new(MemoryAuditLog::new(
+        ids.chain_id(),
+        ids.store_id(),
+        "test-cdr-oversized",
+        Timestamp::UNIX_EPOCH,
+        None,
+    ));
+
+    // Use a small inspection cap (2 KiB) so tests exercise oversized-file paths without allocating
+    // 65+ MiB buffers.
+    let pipeline = Arc::new(SanitizerPipeline::enterprise_default().with_max_inspect_bytes(2048));
+    let mut cfg = EngineConfig::new(
+        vec![downloads.clone()],
+        downloads.clone(),
+        dir.path().to_path_buf(),
+    );
+    cfg.http.proxy = zeus_http::ProxyConfig::None;
+    let engine = EngineBuilder::new(cfg)
+        .journal(journal.clone())
+        .audit(audit.clone())
+        .sanitizer_pipeline(pipeline)
+        .build()
+        .await
+        .unwrap();
+
+    // 1. Oversized HTML (> 2 KiB cap) MUST be refused rather than silently truncated on rewrite!
+    let big_html = format!(
+        "<!doctype html><html><body><p>{}</p><script>alert(1)</script></body></html>",
+        "A".repeat(4096)
+    );
+    let err_html = engine
+        .ingest_push(
+            req("https://docs.example/huge.html", "huge.html"),
+            Box::new(SlicePushReceiver::from_bytes(
+                "huge.html",
+                Some("text/html"),
+                big_html.as_bytes(),
+            )),
+        )
+        .await
+        .expect_err("oversized HTML must be rejected, never silently truncated");
+    assert_eq!(
+        zeus_types::ToEnvelope::to_envelope(&err_html).code.as_str(),
+        zeus_types::codes::POLICY_QUARANTINE_BLOCKED
+    );
+    assert!(!downloads.join("huge.html").exists());
+
+    // 2. Oversized valid `.safetensors` (> 2 KiB cap) passes cleanly without truncation!
+    let st_header = r#"{"w":{"dtype":"U8","shape":[4096],"data_offsets":[0,4096]}}"#;
+    let mut big_st = Vec::new();
+    big_st.extend_from_slice(&(st_header.len() as u64).to_le_bytes());
+    big_st.extend_from_slice(st_header.as_bytes());
+    big_st.extend_from_slice(&vec![0x5Au8; 4096]);
+    assert!(big_st.len() > 2048);
+
+    let mut st_rx = SlicePushReceiver::from_bytes(
+        "shard.safetensors",
+        Some("application/octet-stream"),
+        &big_st,
+    );
+    st_rx.meta.verification_basis = Some(VerificationBasis::SigstoreAttested);
+    let st_job = engine
+        .ingest_push(
+            req(
+                "https://models.example/shard.safetensors",
+                "shard.safetensors",
+            ),
+            Box::new(st_rx),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_job.state, JobState::Completed);
+    let st_res = st_job.result.as_ref().unwrap();
+    assert_eq!(std::fs::read(&st_res.path).unwrap(), big_st);
+    // Verify verification_basis was persisted in the journal VerifyResult!
+    let stored_st = journal.job(st_job.id).unwrap().unwrap();
+    assert_eq!(
+        stored_st
+            .internal
+            .verify_result
+            .as_ref()
+            .and_then(|v| v.verification_basis),
+        Some(VerificationBasis::SigstoreAttested)
+    );
+
+    // 3. Oversized GGUF (> 2 KiB cap) with appended ZIP EOCD polyglot in its tail is HARD-REJECTED!
+    let mut big_gguf = Vec::new();
+    big_gguf.extend_from_slice(b"GGUF");
+    big_gguf.extend_from_slice(&3u32.to_le_bytes());
+    big_gguf.extend_from_slice(&1u64.to_le_bytes());
+    big_gguf.extend_from_slice(&0u64.to_le_bytes());
+    big_gguf.resize(4096, 0x11);
+    // Append a minimal ZIP EOCD (`PK\x05\x06` + 18 zero bytes) past the 2 KiB leading inspect window.
+    big_gguf.extend_from_slice(b"PK\x05\x06");
+    big_gguf.extend_from_slice(&[0u8; 18]);
+
+    let err_gguf = engine
+        .ingest_push(
+            req("https://models.example/polyglot.gguf", "polyglot.gguf"),
+            Box::new(SlicePushReceiver::from_bytes(
+                "polyglot.gguf",
+                Some("application/octet-stream"),
+                &big_gguf,
+            )),
+        )
+        .await
+        .expect_err("oversized GGUF with appended ZIP EOCD polyglot in tail must be rejected");
+    assert_eq!(
+        zeus_types::ToEnvelope::to_envelope(&err_gguf).code.as_str(),
+        zeus_types::codes::POLICY_QUARANTINE_BLOCKED
+    );
+    assert!(!downloads.join("polyglot.gguf").exists());
+
+    // 4. Small HTML sanitization propagates `converter_chain` onto durable `VerifyResult`.
+    let small_html = b"<html><body><h1>Title</h1><script>x()</script><p>Body</p></body></html>";
+    let html_job = engine
+        .ingest_push(
+            req("https://docs.example/small.html", "small.html"),
+            Box::new(SlicePushReceiver::from_bytes(
+                "small.html",
+                Some("text/html"),
+                small_html,
+            )),
+        )
+        .await
+        .unwrap();
+    let stored_html = journal.job(html_job.id).unwrap().unwrap();
+    let vr = stored_html.internal.verify_result.as_ref().unwrap();
+    assert_eq!(vr.converter_chain.len(), 1);
+    assert_eq!(vr.converter_chain[0].tool, "zeus.cdr.document");
+    engine.shutdown().await.unwrap();
+
+    // 5. Even a custom stage returning `sanitized_bytes` on an oversized unknown binary MUST be
+    //    refused (never silently truncating the file on disk!).
+    struct AlwaysRewriteStage;
+    impl CdrStage for AlwaysRewriteStage {
+        fn name(&self) -> &'static str {
+            "custom_rewriter"
+        }
+        fn inspect(&self, input: &CdrInput<'_>) -> zeus_verify::VerifyResult<CdrStageOutcome> {
+            Ok(CdrStageOutcome {
+                action: Some(CdrAction::Sanitize),
+                sanitized_bytes: Some(input.bytes.to_vec()),
+                ..CdrStageOutcome::default()
+            })
+        }
+    }
+    let dir2 = TempDir::new().unwrap();
+    let custom_pipeline = Arc::new(
+        SanitizerPipeline::new()
+            .with_max_inspect_bytes(1024)
+            .with_stage(Arc::new(AlwaysRewriteStage)),
+    );
+    let (engine2, _) = make_engine(
+        &dir2,
+        QuarantinePolicy::default(),
+        Some(custom_pipeline),
+        None,
+    )
+    .await;
+    let big_bin = vec![0xFFu8; 3000];
+    let err_bin = engine2
+        .ingest_push(
+            req("https://files.example/blob.raw", "blob.raw"),
+            Box::new(SlicePushReceiver::from_bytes(
+                "blob.raw",
+                Some("application/octet-stream"),
+                &big_bin,
+            )),
+        )
+        .await
+        .expect_err("custom stage requesting rewrite on oversized file must be rejected");
+    assert_eq!(
+        zeus_types::ToEnvelope::to_envelope(&err_bin).code.as_str(),
+        zeus_types::codes::POLICY_QUARANTINE_BLOCKED
+    );
+    assert!(!dir2.path().join("downloads").join("blob.raw").exists());
+    engine2.shutdown().await.unwrap();
 }

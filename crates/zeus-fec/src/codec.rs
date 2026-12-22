@@ -10,6 +10,12 @@ use crate::{FecError, FecResult};
 
 /// Default source block size (4 MiB, aligned with `ZEUSAB2` chunks).
 pub const DEFAULT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+/// Maximum permitted source block size (16 MiB).
+pub const MAX_BLOCK_SIZE: usize = 16 * 1024 * 1024;
+/// RFC 6330 maximum source symbols (`K`) per source block.
+pub const MAX_SOURCE_SYMBOLS: u64 = 56_403;
+/// Default maximum reconstructed bundle size in bytes (512 MiB).
+pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 /// Default RaptorQ repair symbol overhead percentage (15%).
 pub const DEFAULT_REPAIR_OVERHEAD_PCT: u8 = 15;
 /// RFC 6330 symbol alignment in bytes.
@@ -50,9 +56,15 @@ impl FecConfig {
                 "symbol_size must be a non-zero multiple of 8 within MTU-1400",
             ));
         }
-        if self.block_size == 0 || self.block_size > 16 * 1024 * 1024 {
+        if self.block_size == 0 || self.block_size > MAX_BLOCK_SIZE {
             return Err(FecError::InvalidConfig(
                 "block_size must be between 1 byte and 16 MiB",
+            ));
+        }
+        let max_k = (self.block_size as u64).div_ceil(u64::from(self.symbol_size));
+        if max_k == 0 || max_k > MAX_SOURCE_SYMBOLS {
+            return Err(FecError::InvalidConfig(
+                "block_size and symbol_size exceed RFC 6330 source symbol limit",
             ));
         }
         if self.repair_overhead_pct > 200 {
@@ -163,6 +175,7 @@ pub struct BlockDecoder {
     bundle_hash_prefix: [u8; 8],
     sbn: u16,
     symbol_size: u16,
+    max_seen_esis: usize,
     decoder: Decoder,
     auth: BlockAuth,
     seen_esis: BTreeSet<u32>,
@@ -179,17 +192,28 @@ impl BlockDecoder {
         auth: BlockAuth,
     ) -> FecResult<Self> {
         if block_len == 0
+            || block_len > MAX_BLOCK_SIZE as u64
             || symbol_size == 0
             || symbol_size > MAX_SYMBOL_SIZE
             || !symbol_size.is_multiple_of(u16::from(SYMBOL_ALIGNMENT))
         {
             return Err(FecError::InvalidConfig("invalid block decoder parameters"));
         }
+        let k = block_len.div_ceil(u64::from(symbol_size));
+        if k == 0 || k > MAX_SOURCE_SYMBOLS {
+            return Err(FecError::InvalidConfig(
+                "source block exceeds RFC 6330 symbol limit",
+            ));
+        }
+        let k_usize = usize::try_from(k)
+            .map_err(|_| FecError::InvalidConfig("source block symbol count overflow"))?;
+        let max_seen_esis = k_usize.max(1).saturating_mul(4).saturating_add(64);
         let oti = block_oti(block_len, symbol_size);
         Ok(Self {
             bundle_hash_prefix,
             sbn,
             symbol_size,
+            max_seen_esis,
             decoder: Decoder::new(oti),
             auth,
             seen_esis: BTreeSet::new(),
@@ -199,8 +223,10 @@ impl BlockDecoder {
 
     /// Feeds one CRC-verified `Ak1Frame` into the RFC 6330 RaptorQ decoder.
     ///
-    /// Ignores duplicate ESIs safely. As soon as rank-K is reached, immediately authenticates the
-    /// reconstructed block via [`BlockAuth`] before returning `Ok(Some(bytes))`.
+    /// Ignores duplicate ESIs safely and bounds the number of distinct unseen ESIs accepted per
+    /// block so hostile ESI floods cannot exhaust memory. As soon as rank-K is reached,
+    /// immediately authenticates the reconstructed block via [`BlockAuth`] before returning
+    /// `Ok(Some(bytes))`.
     pub fn push_frame(&mut self, frame: Ak1Frame) -> FecResult<Option<Vec<u8>>> {
         if frame.bundle_hash_prefix != self.bundle_hash_prefix || frame.sbn != self.sbn {
             return Err(FecError::SessionMismatch);
@@ -213,9 +239,15 @@ impl BlockDecoder {
         if self.decoded.is_some() {
             return Ok(None);
         }
-        if !self.seen_esis.insert(frame.esi) {
+        if self.seen_esis.contains(&frame.esi) {
             return Ok(None);
         }
+        if self.seen_esis.len() >= self.max_seen_esis {
+            return Err(FecError::MalformedFrame(
+                "source block exceeded distinct symbol ceiling",
+            ));
+        }
+        self.seen_esis.insert(frame.esi);
         let packet = EncodingPacket::new(PayloadId::new(0, frame.esi), frame.symbol);
         if let Some(bytes) = self.decoder.decode(packet) {
             if !self.auth.verify(self.sbn, &bytes) {
@@ -272,8 +304,8 @@ impl StreamManifest {
         if sbn >= self.num_blocks {
             return None;
         }
-        let start = u64::from(sbn) * u64::from(self.block_size);
-        let remaining = self.total_bytes.saturating_sub(start);
+        let start = u64::from(sbn).checked_mul(u64::from(self.block_size))?;
+        let remaining = self.total_bytes.checked_sub(start)?;
         Some(remaining.min(u64::from(self.block_size)))
     }
 }
@@ -333,13 +365,75 @@ pub struct StreamDecoder {
 }
 
 impl StreamDecoder {
-    /// Initializes decoders for all source blocks described in `manifest`, binding each block's
-    /// decoder to a verified O(log N) Merkle inclusion proof against `manifest.root_merkle_blake3`.
+    /// Initializes decoders for all source blocks described in `manifest` enforcing
+    /// [`DEFAULT_MAX_BUNDLE_BYTES`], binding each block's decoder to a verified O(log N) Merkle
+    /// inclusion proof against `manifest.root_merkle_blake3`.
     pub fn new(manifest: StreamManifest) -> FecResult<Self> {
+        Self::with_max_bundle_bytes(manifest, DEFAULT_MAX_BUNDLE_BYTES)
+    }
+
+    /// Initializes decoders for all source blocks described in `manifest` enforcing a caller-chosen
+    /// maximum total bundle size ceiling `max_bundle_bytes`.
+    pub fn with_max_bundle_bytes(
+        manifest: StreamManifest,
+        max_bundle_bytes: u64,
+    ) -> FecResult<Self> {
+        if max_bundle_bytes == 0
+            || manifest.total_bytes == 0
+            || manifest.total_bytes > max_bundle_bytes
+        {
+            return Err(FecError::InvalidConfig(
+                "stream total_bytes exceeds bundle ceiling or is empty",
+            ));
+        }
+        if usize::try_from(manifest.total_bytes).is_err() {
+            return Err(FecError::InvalidConfig(
+                "stream total_bytes exceeds addressable memory",
+            ));
+        }
+        if manifest.block_size == 0 || (manifest.block_size as usize) > MAX_BLOCK_SIZE {
+            return Err(FecError::InvalidConfig(
+                "stream block_size must be between 1 byte and 16 MiB",
+            ));
+        }
+        if manifest.symbol_size == 0
+            || manifest.symbol_size > MAX_SYMBOL_SIZE
+            || !manifest
+                .symbol_size
+                .is_multiple_of(u16::from(SYMBOL_ALIGNMENT))
+        {
+            return Err(FecError::InvalidConfig(
+                "stream symbol_size is outside RFC 6330 / MTU-1400 bounds",
+            ));
+        }
         if manifest.num_blocks == 0
             || manifest.block_leaves.len() != usize::from(manifest.num_blocks)
         {
             return Err(FecError::InvalidConfig("inconsistent stream manifest"));
+        }
+        let mut block_lengths = Vec::with_capacity(usize::from(manifest.num_blocks));
+        let mut total_sum = 0u64;
+        for sbn in 0..manifest.num_blocks {
+            let block_len = manifest
+                .block_len(sbn)
+                .ok_or(FecError::InvalidConfig("missing block length"))?;
+            if block_len == 0 || block_len > MAX_BLOCK_SIZE as u64 {
+                return Err(FecError::InvalidConfig("source block length out of bounds"));
+            }
+            if block_len.div_ceil(u64::from(manifest.symbol_size)) > MAX_SOURCE_SYMBOLS {
+                return Err(FecError::InvalidConfig(
+                    "source block exceeds RFC 6330 symbol limit",
+                ));
+            }
+            total_sum = total_sum
+                .checked_add(block_len)
+                .ok_or(FecError::InvalidConfig("stream total_bytes overflow"))?;
+            block_lengths.push(block_len);
+        }
+        if total_sum != manifest.total_bytes {
+            return Err(FecError::InvalidConfig(
+                "stream total_bytes does not equal sum of source block lengths",
+            ));
         }
         let tree = BlockMerkleTree::from_leaves(manifest.block_leaves.clone());
         if tree.root() != manifest.root_merkle_blake3 {
@@ -347,16 +441,12 @@ impl StreamDecoder {
         }
         let prefix = manifest.bundle_hash_prefix();
         let mut decoders = Vec::with_capacity(usize::from(manifest.num_blocks));
-        for sbn in 0..manifest.num_blocks {
-            let block_len = manifest
-                .block_len(sbn)
-                .ok_or(FecError::InvalidConfig("missing block length"))?;
-            let proof = tree
-                .proof(usize::from(sbn))
-                .ok_or(FecError::MerkleVerificationFailed)?;
+        for (sbn, block_len) in block_lengths.into_iter().enumerate() {
+            let sbn_u16 = sbn as u16;
+            let proof = tree.proof(sbn).ok_or(FecError::MerkleVerificationFailed)?;
             decoders.push(BlockDecoder::new(
                 prefix,
-                sbn,
+                sbn_u16,
                 block_len,
                 manifest.symbol_size,
                 BlockAuth::MerkleProof {
@@ -414,9 +504,13 @@ impl StreamDecoder {
         if !self.is_complete() {
             return None;
         }
-        let mut out = Vec::with_capacity(self.manifest.total_bytes as usize);
+        let total = usize::try_from(self.manifest.total_bytes).ok()?;
+        let mut out = Vec::with_capacity(total);
         for block in &self.completed_blocks {
             out.extend_from_slice(block.as_ref()?);
+        }
+        if out.len() != total {
+            return None;
         }
         Some(out)
     }
@@ -543,5 +637,115 @@ mod tests {
             }
         }
         assert!(saw_merkle_err);
+    }
+
+    #[test]
+    fn rejects_unbounded_block_or_bundle_dimensions_and_caps_esi_flood() {
+        let leaf = block_leaf_hash(0, &[1u8; 16]);
+        let prefix = [1u8; 8];
+
+        // 1. BlockDecoder rejects block_len > 16 MiB and u64::MAX without panicking.
+        assert!(matches!(
+            BlockDecoder::new(
+                prefix,
+                0,
+                (MAX_BLOCK_SIZE as u64) + 1,
+                DEFAULT_SYMBOL_SIZE,
+                BlockAuth::Leaf(leaf),
+            ),
+            Err(FecError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            BlockDecoder::new(
+                prefix,
+                0,
+                u64::MAX,
+                DEFAULT_SYMBOL_SIZE,
+                BlockAuth::Leaf(leaf),
+            ),
+            Err(FecError::InvalidConfig(_))
+        ));
+
+        // 2. BlockDecoder rejects K > 56_403 (e.g. 16 MiB with 8-byte symbols -> K = 2_097_152).
+        assert!(matches!(
+            BlockDecoder::new(prefix, 0, MAX_BLOCK_SIZE as u64, 8, BlockAuth::Leaf(leaf),),
+            Err(FecError::InvalidConfig(_))
+        ));
+
+        // 3. StreamDecoder rejects u64::MAX total_bytes, inflated total_bytes != sum(block_len),
+        //    and values exceeding max_bundle_bytes.
+        let tree = BlockMerkleTree::from_leaves(vec![leaf]);
+        let root = tree.root();
+        let bad_u64_max = StreamManifest {
+            total_bytes: u64::MAX,
+            block_size: 4096,
+            symbol_size: DEFAULT_SYMBOL_SIZE,
+            num_blocks: 1,
+            root_merkle_blake3: root,
+            block_leaves: vec![leaf],
+        };
+        assert!(matches!(
+            StreamDecoder::new(bad_u64_max),
+            Err(FecError::InvalidConfig(_))
+        ));
+
+        let bad_sum = StreamManifest {
+            total_bytes: 8192,
+            block_size: 4096,
+            symbol_size: DEFAULT_SYMBOL_SIZE,
+            num_blocks: 1,
+            root_merkle_blake3: root,
+            block_leaves: vec![leaf],
+        };
+        assert!(matches!(
+            StreamDecoder::new(bad_sum),
+            Err(FecError::InvalidConfig(_))
+        ));
+
+        let over_cap = StreamManifest {
+            total_bytes: 4096,
+            block_size: 4096,
+            symbol_size: DEFAULT_SYMBOL_SIZE,
+            num_blocks: 1,
+            root_merkle_blake3: root,
+            block_leaves: vec![leaf],
+        };
+        assert!(matches!(
+            StreamDecoder::with_max_bundle_bytes(over_cap, 2048),
+            Err(FecError::InvalidConfig(_))
+        ));
+
+        // 4. BlockDecoder::push_frame caps seen_esis against hostile ESI flood.
+        //    For block_len = 64, symbol_size = 64 => K = 1 => cap = 4 * 1 + 64 = 68.
+        //    Feed high repair ESIs (linearly dependent all-zero symbols never reach rank-K).
+        let mut dec = BlockDecoder::new(prefix, 0, 64, 64, BlockAuth::Leaf(leaf)).unwrap();
+        let mut hit_cap = false;
+        for esi in 10_000u32..10_200u32 {
+            let frame = Ak1Frame {
+                bundle_hash_prefix: prefix,
+                sbn: 0,
+                esi,
+                symbol: vec![0u8; 64],
+            };
+            match dec.push_frame(frame) {
+                Ok(None) => {}
+                Ok(Some(_)) => panic!("all-zero repair flood should not authenticate"),
+                Err(FecError::MalformedFrame(_)) => {
+                    hit_cap = true;
+                    break;
+                }
+                Err(FecError::MerkleVerificationFailed) => {
+                    // If RaptorQ ever solved rank-K on all-zero data, Merkle rejected it; keep
+                    // verifying cap stays strictly bounded.
+                    assert!(dec.symbols_received() <= 68);
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(dec.symbols_received() <= 68);
+        assert!(
+            hit_cap || dec.symbols_received() <= 68,
+            "ESI set must remain bounded"
+        );
     }
 }

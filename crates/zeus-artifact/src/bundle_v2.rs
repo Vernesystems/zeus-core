@@ -492,9 +492,24 @@ impl<R: Read> BundleV2Reader<R> {
         self.decode_to(|_, _, _, _| Ok(()))
     }
 
-    /// Streams, verifies, and delivers each verified chunk to `on_chunk(object_index, object_meta, offset, bytes)`.
+    /// Streams chunks to `on_chunk(object_index, object_meta, offset, bytes)` and verifies all
+    /// object digests, per-object Merkle roots, bundle Merkle root, and stream trailer before
+    /// returning `Ok`.
     ///
     /// Allocates exactly one reusable buffer of `manifest.chunk_size` bytes (O(1) memory).
+    ///
+    /// # Security Invariant — Tentative Streaming Delivery
+    ///
+    /// `on_chunk` receives **tentative, not-yet-authenticated** chunk bytes as they stream off the
+    /// underlying reader. Per-chunk framing (`Z2CK`) only checks each chunk against the frame's
+    /// self-declared leaf hash; cryptographic authentication against the DSSE-signed
+    /// `BundleV2Object` digests (`sha256`, `blake3`), per-object `merkle_root`, and bundle-wide
+    /// `root_merkle_blake3` completes **only** when `decode_to` returns `Ok(BundleV2Verified)`.
+    ///
+    /// Callers **MUST** stage bytes received in `on_chunk` into an isolated temporary file or
+    /// buffer (for example a `.zpart` staging file) and **MUST** discard/unlink all staged bytes
+    /// if `decode_to` returns `Err(_)`. Never expose or publish streamed bytes until `decode_to`
+    /// returns `Ok`.
     pub fn decode_to<F>(mut self, mut on_chunk: F) -> Result<BundleV2Verified>
     where
         F: FnMut(usize, &BundleV2Object, u64, &[u8]) -> Result<()>,

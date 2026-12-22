@@ -76,6 +76,8 @@ fn pending(
                 detected_mime: None,
                 verified_at: Timestamp::UNIX_EPOCH,
                 mtime_ms: u64::try_from(meta.mtime_ms).ok(),
+                verification_basis: None,
+                converter_chain: Vec::new(),
             }),
             finalize: Some(FinalizeState {
                 phase: FinalizePhase::Intent,

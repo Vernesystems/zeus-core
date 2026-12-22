@@ -16,8 +16,9 @@ pub mod frame;
 pub mod merkle;
 
 pub use codec::{
-    BlockDecoder, BlockEncoder, DEFAULT_BLOCK_SIZE, DEFAULT_REPAIR_OVERHEAD_PCT, FecConfig,
-    StreamDecoder, StreamEncoder,
+    BlockDecoder, BlockEncoder, DEFAULT_BLOCK_SIZE, DEFAULT_MAX_BUNDLE_BYTES,
+    DEFAULT_REPAIR_OVERHEAD_PCT, FecConfig, MAX_BLOCK_SIZE, MAX_SOURCE_SYMBOLS, StreamDecoder,
+    StreamEncoder,
 };
 pub use frame::{
     AK1_HEADER_BYTES, AK1_MAGIC, AK1_TRAILER_BYTES, Ak1Frame, DEFAULT_MTU, DEFAULT_SYMBOL_SIZE,

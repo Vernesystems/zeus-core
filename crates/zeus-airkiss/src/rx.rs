@@ -18,7 +18,10 @@ use tokio_util::sync::CancellationToken;
 use zeus_artifact::{BundleV2Manifest, BundleV2Reader, BundleV2Verified};
 use zeus_engine::{IngestChunk, IngestMetadata, PushReceiver};
 use zeus_fec::codec::{StreamDecoder, StreamEncoder, StreamManifest};
-use zeus_fec::{DEFAULT_MTU, FecConfig};
+use zeus_fec::{
+    Ak1Frame, DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MTU, FecConfig, MAX_BLOCK_SIZE, MAX_SOURCE_SYMBOLS,
+    MAX_SYMBOL_SIZE,
+};
 use zeus_types::{ErrorEnvelope, Hex256, ToEnvelope, VerificationBasis};
 use zeus_verify::dsse::TrustedEd25519Key;
 
@@ -30,6 +33,12 @@ pub const ANNOUNCE_HEADER_MAGIC: [u8; 4] = *b"AK1H";
 pub const ANNOUNCE_LEAF_MAGIC: [u8; 4] = *b"AK1L";
 /// Maximum BLAKE3 leaf digests (32 bytes each) carried per `AK1L` datagram within MTU-1400.
 const LEAVES_PER_PAGE: usize = 40;
+/// Maximum concurrent pending/active unauthenticated sessions tracked by [`AirKissReceiver`].
+const MAX_CONCURRENT_SESSIONS: usize = 4;
+/// Maximum total pre-manifest CRC-verified `AK1\0` frames buffered across all pending sessions.
+const MAX_BUFFERED_SYMBOLS: usize = 4096;
+/// Maximum leaf digests accepted for a session before its `AK1H` header arrives.
+const MAX_PRE_ANNOUNCE_LEAVES: usize = 4096;
 
 /// Session-announce header describing a unidirectional FEC transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +97,31 @@ impl SessionAnnounce {
         if total_bytes == 0 || block_size == 0 || num_blocks == 0 {
             return Err(AirKissError::Malformed("empty session parameters"));
         }
+        if total_bytes > DEFAULT_MAX_BUNDLE_BYTES || usize::try_from(total_bytes).is_err() {
+            return Err(AirKissError::Malformed(
+                "session total_bytes exceeds safety ceiling",
+            ));
+        }
+        if (block_size as usize) > MAX_BLOCK_SIZE {
+            return Err(AirKissError::Malformed(
+                "session block_size exceeds 16 MiB ceiling",
+            ));
+        }
+        if symbol_size == 0 || symbol_size > MAX_SYMBOL_SIZE || !symbol_size.is_multiple_of(8) {
+            return Err(AirKissError::Malformed(
+                "session symbol_size is outside MTU-1400 / RFC 6330 bounds",
+            ));
+        }
+        if u64::from(block_size).div_ceil(u64::from(symbol_size)) > MAX_SOURCE_SYMBOLS {
+            return Err(AirKissError::Malformed(
+                "session block exceeds RFC 6330 symbol limit",
+            ));
+        }
+        if total_bytes.div_ceil(u64::from(block_size)) != u64::from(num_blocks) {
+            return Err(AirKissError::Malformed(
+                "session num_blocks does not match total_bytes and block_size",
+            ));
+        }
         Ok(Self {
             total_bytes,
             block_size,
@@ -140,6 +174,9 @@ impl LeafPage {
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&bytes[4..12]);
         let start_sbn = u16::from_le_bytes([bytes[12], bytes[13]]);
+        if start_sbn.checked_add((count - 1) as u16).is_none() {
+            return Err(AirKissError::Malformed("block digest SBN range overflow"));
+        }
         let mut leaves = Vec::with_capacity(count);
         for i in 0..count {
             let off = 16 + i * 32;
@@ -299,6 +336,84 @@ pub struct ReceivedBundle {
     pub datagrams_discarded: usize,
 }
 
+/// Per-`bundle_hash_prefix` reassembly state tracked inside [`AirKissReceiver::receive_bundle`].
+struct PendingSession {
+    last_seen: u64,
+    announce: Option<SessionAnnounce>,
+    leaves: BTreeMap<u16, Hex256>,
+    buffered_frames: Vec<Ak1Frame>,
+    decoder: Option<StreamDecoder>,
+}
+
+impl PendingSession {
+    fn new(tick: u64) -> Self {
+        Self {
+            last_seen: tick,
+            announce: None,
+            leaves: BTreeMap::new(),
+            buffered_frames: Vec::new(),
+            decoder: None,
+        }
+    }
+}
+
+/// Eviction tier determining which existing pending sessions an incoming packet may displace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvictPolicy {
+    /// Only evict unannounced sessions (`announce.is_none() && decoder.is_none()`).
+    UnannouncedOnly,
+    /// Evict unannounced sessions first, else oldest session without an active decoder.
+    NonActiveOnly,
+    /// Evict unannounced first, else non-active, else oldest overall.
+    AnyOldest,
+}
+
+fn ensure_session_slot(
+    sessions: &mut BTreeMap<[u8; 8], PendingSession>,
+    prefix: [u8; 8],
+    tick: u64,
+    policy: EvictPolicy,
+) -> Option<&mut PendingSession> {
+    if sessions.contains_key(&prefix) {
+        return sessions.get_mut(&prefix);
+    }
+    if sessions.len() >= MAX_CONCURRENT_SESSIONS {
+        let victim = sessions
+            .iter()
+            .filter(|(_, s)| s.announce.is_none() && s.decoder.is_none())
+            .min_by_key(|(_, s)| s.last_seen)
+            .map(|(k, _)| *k)
+            .or_else(|| {
+                if matches!(policy, EvictPolicy::NonActiveOnly | EvictPolicy::AnyOldest) {
+                    sessions
+                        .iter()
+                        .filter(|(_, s)| s.decoder.is_none())
+                        .min_by_key(|(_, s)| s.last_seen)
+                        .map(|(k, _)| *k)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if policy == EvictPolicy::AnyOldest {
+                    sessions
+                        .iter()
+                        .min_by_key(|(_, s)| s.last_seen)
+                        .map(|(k, _)| *k)
+                } else {
+                    None
+                }
+            })?;
+        sessions.remove(&victim);
+    }
+    sessions.insert(prefix, PendingSession::new(tick));
+    sessions.get_mut(&prefix)
+}
+
+fn total_buffered_symbols(sessions: &BTreeMap<[u8; 8], PendingSession>) -> usize {
+    sessions.values().map(|s| s.buffered_frames.len()).sum()
+}
+
 /// Receive-only unidirectional UDP + RFC 6330 RaptorQ receiver for `ZEUSAB2` bundles.
 ///
 /// Never calls `send` or `send_to`: structurally incapable of emitting return traffic across a
@@ -335,10 +450,8 @@ impl AirKissReceiver {
     /// proofs, DSSE Ed25519 signature, chunk hashes, and bundle Merkle root.
     pub async fn receive_bundle(&self, idle_timeout: Duration) -> AirKissResult<ReceivedBundle> {
         let mut buf = vec![0u8; DEFAULT_MTU + 64];
-        let mut announce: Option<SessionAnnounce> = None;
-        let mut leaves: BTreeMap<u16, Hex256> = BTreeMap::new();
-        let mut buffered_symbols: Vec<Vec<u8>> = Vec::new();
-        let mut decoder: Option<StreamDecoder> = None;
+        let mut sessions: BTreeMap<[u8; 8], PendingSession> = BTreeMap::new();
+        let mut tick = 0u64;
         let mut datagrams_received = 0usize;
         let mut datagrams_discarded = 0usize;
 
@@ -348,58 +461,140 @@ impl AirKissReceiver {
                 Ok(Err(e)) => return Err(AirKissError::Io(e)),
                 Err(_) => return Err(AirKissError::Timeout),
             };
+            tick = tick.saturating_add(1);
             let pkt = &buf[..n];
             if pkt.len() < 4 {
                 datagrams_discarded += 1;
                 continue;
             }
+            let mut candidate_prefix: Option<[u8; 8]> = None;
+
             match &pkt[0..4] {
                 b"AK1H" => match SessionAnnounce::decode(pkt) {
                     Ok(hdr) => {
-                        datagrams_received += 1;
-                        if announce.is_none() {
-                            announce = Some(hdr);
+                        let prefix = hdr.bundle_hash_prefix();
+                        let Some(session) = ensure_session_slot(
+                            &mut sessions,
+                            prefix,
+                            tick,
+                            EvictPolicy::AnyOldest,
+                        ) else {
+                            datagrams_discarded += 1;
+                            continue;
+                        };
+                        if let Some(ref existing) = session.announce {
+                            if existing != &hdr {
+                                datagrams_discarded += 1;
+                                continue;
+                            }
+                        } else {
+                            session.leaves.retain(|&sbn, _| sbn < hdr.num_blocks);
+                            session.announce = Some(hdr);
                         }
+                        session.last_seen = tick;
+                        datagrams_received += 1;
+                        candidate_prefix = Some(prefix);
                     }
                     Err(_) => datagrams_discarded += 1,
                 },
                 b"AK1L" => match LeafPage::decode(pkt) {
                     Ok(page) => {
-                        datagrams_received += 1;
-                        for (i, leaf) in page.leaves.into_iter().enumerate() {
-                            leaves.insert(page.start_sbn + i as u16, leaf);
+                        let prefix = page.bundle_hash_prefix;
+                        let Some(session) = ensure_session_slot(
+                            &mut sessions,
+                            prefix,
+                            tick,
+                            EvictPolicy::NonActiveOnly,
+                        ) else {
+                            datagrams_discarded += 1;
+                            continue;
+                        };
+                        let valid_sbns = if let Some(ref hdr) = session.announce {
+                            page.bundle_hash_prefix == hdr.bundle_hash_prefix()
+                                && (0..page.leaves.len()).all(|i| {
+                                    u16::try_from(i)
+                                        .ok()
+                                        .and_then(|off| page.start_sbn.checked_add(off))
+                                        .is_some_and(|sbn| sbn < hdr.num_blocks)
+                                })
+                        } else {
+                            session.leaves.len().saturating_add(page.leaves.len())
+                                <= MAX_PRE_ANNOUNCE_LEAVES
+                        };
+                        if !valid_sbns {
+                            datagrams_discarded += 1;
+                            continue;
                         }
+                        for (i, leaf) in page.leaves.into_iter().enumerate() {
+                            if let Some(sbn) = u16::try_from(i)
+                                .ok()
+                                .and_then(|off| page.start_sbn.checked_add(off))
+                            {
+                                session.leaves.insert(sbn, leaf);
+                            }
+                        }
+                        session.last_seen = tick;
+                        datagrams_received += 1;
+                        candidate_prefix = Some(prefix);
                     }
                     Err(_) => datagrams_discarded += 1,
                 },
-                b"AK1\0" => {
-                    datagrams_received += 1;
-                    if let Some(dec) = decoder.as_mut() {
-                        match dec.push_wire_packet(pkt) {
-                            Ok(_) => {}
-                            Err(zeus_fec::FecError::MerkleVerificationFailed) => {
-                                return Err(AirKissError::Fec(
-                                    zeus_fec::FecError::MerkleVerificationFailed,
-                                ));
+                b"AK1\0" => match Ak1Frame::decode(pkt) {
+                    Ok(frame) => {
+                        let prefix = frame.bundle_hash_prefix;
+                        let buffered_total = total_buffered_symbols(&sessions);
+                        let Some(session) = ensure_session_slot(
+                            &mut sessions,
+                            prefix,
+                            tick,
+                            EvictPolicy::UnannouncedOnly,
+                        ) else {
+                            datagrams_discarded += 1;
+                            continue;
+                        };
+                        if let Some(dec) = session.decoder.as_mut() {
+                            datagrams_received += 1;
+                            session.last_seen = tick;
+                            match dec.push_frame(frame) {
+                                Ok(_) => {}
+                                Err(zeus_fec::FecError::MerkleVerificationFailed) => {
+                                    sessions.remove(&prefix);
+                                    return Err(AirKissError::Fec(
+                                        zeus_fec::FecError::MerkleVerificationFailed,
+                                    ));
+                                }
+                                Err(_) => datagrams_discarded += 1,
                             }
-                            Err(_) => datagrams_discarded += 1,
+                        } else if buffered_total < MAX_BUFFERED_SYMBOLS {
+                            // Symbol arrived before all announce metadata; buffer CRC-verified frame.
+                            datagrams_received += 1;
+                            session.last_seen = tick;
+                            session.buffered_frames.push(frame);
+                        } else {
+                            datagrams_discarded += 1;
+                            continue;
                         }
-                    } else {
-                        // Symbol arrived before all announce metadata; buffer until manifest ready.
-                        buffered_symbols.push(pkt.to_vec());
+                        candidate_prefix = Some(prefix);
                     }
-                }
+                    Err(_) => datagrams_discarded += 1,
+                },
                 _ => datagrams_discarded += 1,
             }
 
-            if decoder.is_none()
-                && let Some(ref hdr) = announce
-                && leaves.len() == usize::from(hdr.num_blocks)
+            let Some(prefix) = candidate_prefix else {
+                continue;
+            };
+
+            let mut drop_invalid_session = false;
+            if let Some(session) = sessions.get_mut(&prefix)
+                && session.decoder.is_none()
+                && let Some(ref hdr) = session.announce
+                && session.leaves.len() == usize::from(hdr.num_blocks)
             {
                 let mut ordered_leaves = Vec::with_capacity(usize::from(hdr.num_blocks));
                 let mut complete_leaves = true;
                 for sbn in 0..hdr.num_blocks {
-                    if let Some(leaf) = leaves.get(&sbn) {
+                    if let Some(leaf) = session.leaves.get(&sbn) {
                         ordered_leaves.push(*leaf);
                     } else {
                         complete_leaves = false;
@@ -415,23 +610,38 @@ impl AirKissReceiver {
                         root_merkle_blake3: hdr.root_merkle_blake3,
                         block_leaves: ordered_leaves,
                     };
-                    let mut dec = StreamDecoder::new(manifest)?;
-                    for pkt in std::mem::take(&mut buffered_symbols) {
-                        match dec.push_wire_packet(&pkt) {
-                            Ok(_) => {}
-                            Err(zeus_fec::FecError::MerkleVerificationFailed) => {
-                                return Err(AirKissError::Fec(
-                                    zeus_fec::FecError::MerkleVerificationFailed,
-                                ));
+                    match StreamDecoder::new(manifest) {
+                        Ok(mut dec) => {
+                            for frame in std::mem::take(&mut session.buffered_frames) {
+                                match dec.push_frame(frame) {
+                                    Ok(_) => {}
+                                    Err(zeus_fec::FecError::MerkleVerificationFailed) => {
+                                        sessions.remove(&prefix);
+                                        return Err(AirKissError::Fec(
+                                            zeus_fec::FecError::MerkleVerificationFailed,
+                                        ));
+                                    }
+                                    Err(_) => datagrams_discarded += 1,
+                                }
                             }
-                            Err(_) => datagrams_discarded += 1,
+                            session.decoder = Some(dec);
+                        }
+                        Err(_) => {
+                            // Inconsistent unauthenticated announce/leaves pair: evict without
+                            // disrupting other concurrent sessions.
+                            drop_invalid_session = true;
+                            datagrams_discarded += 1;
                         }
                     }
-                    decoder = Some(dec);
                 }
             }
+            if drop_invalid_session {
+                sessions.remove(&prefix);
+                continue;
+            }
 
-            if let Some(ref dec) = decoder
+            if let Some(session) = sessions.get(&prefix)
+                && let Some(ref dec) = session.decoder
                 && dec.is_complete()
             {
                 let bundle_bytes = dec
@@ -702,5 +912,156 @@ mod tests {
             .unwrap();
         assert_eq!(artifact.blake3, manifest.objects[0].blake3);
         engine.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn session_announce_and_leaf_page_decode_enforce_bounds() {
+        let root = Hex256::from_bytes([0x11; 32]);
+
+        // u64::MAX total_bytes rejected.
+        let huge = SessionAnnounce {
+            total_bytes: u64::MAX,
+            block_size: 4096,
+            symbol_size: zeus_fec::DEFAULT_SYMBOL_SIZE,
+            num_blocks: 1,
+            root_merkle_blake3: root,
+        };
+        assert!(SessionAnnounce::decode(&huge.encode()).is_err());
+
+        // block_size > 16 MiB rejected.
+        let huge_block = SessionAnnounce {
+            total_bytes: (MAX_BLOCK_SIZE as u64) + 1,
+            block_size: (MAX_BLOCK_SIZE as u32) + 1,
+            symbol_size: zeus_fec::DEFAULT_SYMBOL_SIZE,
+            num_blocks: 1,
+            root_merkle_blake3: root,
+        };
+        assert!(SessionAnnounce::decode(&huge_block.encode()).is_err());
+
+        // K > 56_403 (16 MiB / 8 = 2_097_152) rejected.
+        let huge_k = SessionAnnounce {
+            total_bytes: MAX_BLOCK_SIZE as u64,
+            block_size: MAX_BLOCK_SIZE as u32,
+            symbol_size: 8,
+            num_blocks: 1,
+            root_merkle_blake3: root,
+        };
+        assert!(SessionAnnounce::decode(&huge_k.encode()).is_err());
+
+        // Mismatched num_blocks rejected.
+        let bad_blocks = SessionAnnounce {
+            total_bytes: 8192,
+            block_size: 4096,
+            symbol_size: zeus_fec::DEFAULT_SYMBOL_SIZE,
+            num_blocks: 5,
+            root_merkle_blake3: root,
+        };
+        assert!(SessionAnnounce::decode(&bad_blocks.encode()).is_err());
+
+        // Overflowing LeafPage start_sbn + count rejected.
+        let overflow_page = LeafPage {
+            bundle_hash_prefix: [0x11; 8],
+            start_sbn: u16::MAX,
+            leaves: vec![root, root],
+        };
+        assert!(LeafPage::decode(&overflow_page.encode()).is_err());
+    }
+
+    #[tokio::test]
+    async fn spoofed_announces_stray_leaves_and_corrupted_flood_cannot_dos_receiver() {
+        let sk = SigningKey::from_bytes(&[88u8; 32]);
+        let trusted = vec![TrustedEd25519Key::from_verifying_key(sk.verifying_key())];
+        let payload = b"clean verified payload delivered despite adversarial UDP noise".to_vec();
+        let payload_clone = payload.clone();
+        let opts = BundleV2Options {
+            exporter: "zeus-edge".into(),
+            profile: "airkiss-rx".into(),
+            content_class: "rag-corpus".into(),
+            chunk_size: MIN_CHUNK_SIZE,
+            created_at: Timestamp::UNIX_EPOCH,
+            ..BundleV2Options::default()
+        };
+        let mut inputs = [BundleV2Input::new(
+            Some("clean.txt".into()),
+            Some("text/plain".into()),
+            move || Ok(Box::new(Cursor::new(payload_clone.clone())) as Box<dyn Read>),
+        )];
+        let mut bundle_bytes = Vec::new();
+        let manifest =
+            encode_bundle_v2_streaming(&opts, &mut inputs, &sk, &mut bundle_bytes).unwrap();
+
+        let receiver = AirKissReceiver::bind("127.0.0.1:0".parse().unwrap(), trusted)
+            .await
+            .unwrap();
+        let rx_addr = receiver.local_addr().unwrap();
+        let rx_task =
+            tokio::spawn(async move { receiver.receive_bundle(Duration::from_secs(5)).await });
+
+        let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // 1. Send 6 spoofed AK1H sessions before the real transfer (tests bounded 4-session eviction
+        //    and proves the first unauthenticated AK1H is NOT sticky forever!).
+        for i in 0u8..6 {
+            let spoof = SessionAnnounce {
+                total_bytes: 8192,
+                block_size: 4096,
+                symbol_size: zeus_fec::DEFAULT_SYMBOL_SIZE,
+                num_blocks: 2,
+                root_merkle_blake3: Hex256::from_bytes([i + 1; 32]),
+            };
+            attacker.send_to(&spoof.encode(), rx_addr).await.unwrap();
+        }
+
+        // 2. Flood corrupted AK1\0 packets (bad CRC32C) — must be rejected before buffering.
+        let mut corrupt_pkt = vec![0u8; 100];
+        corrupt_pkt[0..4].copy_from_slice(b"AK1\0");
+        for _ in 0..64 {
+            attacker.send_to(&corrupt_pkt, rx_addr).await.unwrap();
+        }
+
+        // 3. Pre-compute the real bundle's prefix and inject a stray out-of-range AK1L page
+        //    matching the real prefix (SBN 500 >= num_blocks) so it would have deadlocked
+        //    `leaves.len() == hdr.num_blocks` before the fix.
+        let fec_cfg = FecConfig {
+            symbol_size: zeus_fec::DEFAULT_SYMBOL_SIZE,
+            repair_overhead_pct: 20,
+            min_repair_symbols: 4,
+            block_size: 32 * 1024,
+        };
+        let (real_manifest, _) = StreamEncoder::new(fec_cfg)
+            .unwrap()
+            .encode_bytes(&bundle_bytes)
+            .unwrap();
+        let stray_leaf = LeafPage {
+            bundle_hash_prefix: real_manifest.bundle_hash_prefix(),
+            start_sbn: 500,
+            leaves: vec![Hex256::from_bytes([0xEE; 32])],
+        };
+        attacker
+            .send_to(&stray_leaf.encode(), rx_addr)
+            .await
+            .unwrap();
+
+        // 4. Now transmit the real signed bundle; it must complete and verify cleanly.
+        let sender = AirKissSender::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            rx_addr,
+            AirKissSenderConfig {
+                fec: fec_cfg,
+                announce_repeats: 3,
+                packet_pacing: Duration::from_micros(50),
+            },
+        )
+        .await
+        .unwrap();
+        sender.send_bundle_bytes(&bundle_bytes).await.unwrap();
+
+        let received = rx_task.await.unwrap().unwrap();
+        assert_eq!(received.bundle_bytes, bundle_bytes);
+        assert_eq!(
+            received.verified.manifest.root_merkle_blake3,
+            manifest.root_merkle_blake3
+        );
+        assert!(received.datagrams_discarded >= 64);
     }
 }

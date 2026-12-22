@@ -59,6 +59,7 @@ fn redact_non_http(raw: &str, mode: RedactMode) -> String {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct OciRef {
     raw: String,
+    host: String,
     registry: String,
     repository: String,
     tag: Option<String>,
@@ -156,11 +157,18 @@ impl OciRef {
         };
         Ok(Self {
             raw: normalized,
+            host: host.to_owned(),
             registry,
             repository: repo.to_owned(),
             tag,
             digest,
         })
+    }
+
+    /// Registry host component without port (IPv6 literals retain brackets, e.g. `[::1]`).
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
     }
 
     /// Registry authority (`host` or `host:port`).
@@ -285,6 +293,7 @@ impl AirKissProfile {
 pub struct AirKissUri {
     raw: String,
     profile: AirKissProfile,
+    host: String,
     authority: String,
     path: String,
 }
@@ -322,6 +331,7 @@ impl AirKissUri {
         Ok(Self {
             raw,
             profile,
+            host: host.to_owned(),
             authority,
             path,
         })
@@ -331,6 +341,12 @@ impl AirKissUri {
     #[must_use]
     pub const fn profile(&self) -> AirKissProfile {
         self.profile
+    }
+
+    /// Host component without port (IPv6 literals retain brackets, e.g. `[::1]`).
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
     }
 
     /// Host (and optional `:port`) authority component.
@@ -415,6 +431,7 @@ impl JsonSchema for AirKissUri {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PirQueryRef {
     raw: String,
+    host: String,
     authority: String,
     corpus: String,
     record_index: Option<u64>,
@@ -479,10 +496,17 @@ impl PirQueryRef {
         };
         Ok(Self {
             raw: parsed.as_str().to_owned(),
+            host: host.to_owned(),
             authority,
             corpus,
             record_index,
         })
+    }
+
+    /// PIR server host component without port (IPv6 literals retain brackets, e.g. `[::1]`).
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
     }
 
     /// PIR server authority (`host` or `host:port`).
@@ -636,13 +660,16 @@ impl ResourceUri {
     }
 
     /// Host component (without port) if present.
+    ///
+    /// Matches [`url::Url::host_str`] across all schemes (IPv6 literals retain brackets, e.g.
+    /// `"[::1]"`).
     #[must_use]
     pub fn host(&self) -> Option<&str> {
         match self {
             Self::Http(u) => u.url().host_str(),
-            Self::Oci(u) => Some(u.registry().split(':').next().unwrap_or(u.registry())),
-            Self::AirKiss(u) => Some(u.authority().split(':').next().unwrap_or(u.authority())),
-            Self::Pir(u) => Some(u.authority().split(':').next().unwrap_or(u.authority())),
+            Self::Oci(u) => Some(u.host()),
+            Self::AirKiss(u) => Some(u.host()),
+            Self::Pir(u) => Some(u.host()),
         }
     }
 }
@@ -801,5 +828,39 @@ mod tests {
         ] {
             assert!(ResourceUri::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn ipv6_hosts_are_preserved_without_truncation() {
+        let http = ResourceUri::parse("https://[::1]:5000/org/model").unwrap();
+        assert_eq!(http.host(), Some("[::1]"));
+
+        let oci = ResourceUri::parse("oci://[::1]:5000/org/model:latest").unwrap();
+        assert_eq!(oci.host(), Some("[::1]"));
+        let ResourceUri::Oci(oci_ref) = &oci else {
+            panic!("expected oci");
+        };
+        assert_eq!(oci_ref.host(), "[::1]");
+        assert_eq!(oci_ref.registry(), "[::1]:5000");
+
+        let ak = ResourceUri::parse("airkiss://[::1]:49000/x").unwrap();
+        assert_eq!(ak.host(), Some("[::1]"));
+        let ResourceUri::AirKiss(ak_uri) = &ak else {
+            panic!("expected airkiss");
+        };
+        assert_eq!(ak_uri.host(), "[::1]");
+        assert_eq!(ak_uri.authority(), "[::1]:49000");
+
+        let ak_mapped =
+            ResourceUri::parse("airkiss+lock://[::ffff:127.0.0.1]:49000/feeds/nvd").unwrap();
+        assert_eq!(ak_mapped.host(), Some("[::ffff:7f00:1]"));
+
+        let pir = ResourceUri::parse("pir://[::1]:8443/corpus/0").unwrap();
+        assert_eq!(pir.host(), Some("[::1]"));
+        let ResourceUri::Pir(pir_ref) = &pir else {
+            panic!("expected pir");
+        };
+        assert_eq!(pir_ref.host(), "[::1]");
+        assert_eq!(pir_ref.authority(), "[::1]:8443");
     }
 }
