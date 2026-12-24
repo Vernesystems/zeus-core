@@ -1680,13 +1680,21 @@ impl<B: MessageBody> Message<B> {
         let Some(id) = id_text.and_then(|s| MessageId::new(s).ok()) else {
             return Err(schema("missing or invalid `id`", None));
         };
+        // This catalogue is protocol v1, whose envelope schema has `v: const 1`. A frame of another
+        // major version must not be read with v1 semantics.
         let v = match obj
             .get("v")
             .and_then(Value::as_u64)
             .and_then(|n| u16::try_from(n).ok())
         {
-            Some(v) if v >= 1 => v,
-            _ => {
+            Some(PROTOCOL_VERSION) => PROTOCOL_VERSION,
+            Some(_) => {
+                return Err(schema(
+                    "unsupported protocol version `v`",
+                    Some(id.as_str().to_owned()),
+                ));
+            }
+            None => {
                 return Err(schema(
                     "missing or invalid `v`",
                     Some(id.as_str().to_owned()),
@@ -1811,6 +1819,21 @@ mod tests {
             R::NETWORK_DISCONNECTED.hint_class(),
             Some(zeus_types::ErrorClass::TransientNetwork)
         );
+    }
+
+    #[test]
+    fn only_protocol_version_one_envelopes_decode() {
+        for v in [0, 2, 7] {
+            let frame = serde_json::json!({"v": v, "id": "e1", "type": "ping", "body": {}});
+            let err = ExtensionMessage::from_json(frame).unwrap_err();
+            // A schema violation that still names the request, so the error can carry `re`.
+            assert!(
+                matches!(&err, DecodeError::Schema { id: Some(id), .. } if id == "e1"),
+                "v = {v}: {err:?}"
+            );
+        }
+        let ok = serde_json::json!({"v": 1, "id": "e1", "type": "ping", "body": {}});
+        assert_eq!(ExtensionMessage::from_json(ok).unwrap().v, PROTOCOL_VERSION);
     }
 
     #[test]
