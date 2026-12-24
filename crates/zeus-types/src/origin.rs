@@ -68,7 +68,13 @@ impl Origin {
         if text.len() > MAX_ORIGIN_BYTES {
             return Err(TypesError::InvalidOrigin { reason: "too long" });
         }
-        Ok(Self(text))
+        let origin = Self(text);
+        if !host_matches_schema(origin.host()) {
+            return Err(TypesError::InvalidOrigin {
+                reason: "host is not a portable DNS name or IP address",
+            });
+        }
+        Ok(origin)
     }
 
     /// The normal-form text, for example `https://portal.example.org`.
@@ -105,6 +111,30 @@ impl Origin {
     #[must_use]
     pub fn allows_session_release(&self) -> bool {
         self.scheme() == "https" || matches!(self.host(), "localhost" | "127.0.0.1" | "[::1]")
+    }
+}
+
+/// The host part of the normative `Origin` pattern (common.schema.json):
+/// `\[[0-9a-f:.]+\]` or `[a-z0-9]([a-z0-9.-]*[a-z0-9])?`.
+///
+/// The `url` crate accepts more than this (`_`, a leading `-`, a trailing `.`), and such origins
+/// would be rejected by every peer that validates against the schema. A trailing dot is rejected
+/// rather than stripped: browsers treat `example.com.` and `example.com` as different origins, so
+/// merging them could attach one site's session material to the other.
+fn host_matches_schema(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return !inner.is_empty()
+            && inner.bytes().all(|b| {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b':' || b == b'.'
+            });
+    }
+    let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = host.as_bytes();
+    match (bytes.first(), bytes.last()) {
+        (Some(&first), Some(&last)) => {
+            alnum(first) && alnum(last) && bytes.iter().all(|&b| alnum(b) || b == b'.' || b == b'-')
+        }
+        _ => false,
     }
 }
 
@@ -441,6 +471,32 @@ mod tests {
         );
         let url = Url::parse("http://example.org:8080/x").unwrap();
         assert_eq!(Origin::from_url(&url).unwrap().host(), "example.org");
+    }
+
+    #[test]
+    fn hosts_outside_the_schema_origin_pattern_are_rejected() {
+        // common.schema.json Origin: host [a-z0-9]([a-z0-9.-]*[a-z0-9])? or a bracketed IPv6.
+        for bad in [
+            "https://a_b.example",
+            "https://-lead.example",
+            "https://example.com.",
+            "https://trail-.example-",
+        ] {
+            assert!(Origin::parse(bad).is_err(), "{bad}");
+            let url = Url::parse(&format!("{bad}/file")).unwrap();
+            assert!(Origin::from_url(&url).is_err(), "{bad}");
+            assert!(HttpUrl::parse(&format!("{bad}/file")).is_err(), "{bad}");
+        }
+        for good in [
+            "https://a-b.example",
+            "https://xn--bcher-kva.example",
+            "http://127.0.0.1:8080",
+            "http://[::1]:3000",
+            "http://localhost",
+            "https://9.example",
+        ] {
+            assert!(Origin::parse(good).is_ok(), "{good}");
+        }
     }
 
     #[test]
